@@ -1,0 +1,216 @@
+<Window x:Class="Switcher.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:Switcher"
+        xmlns:tb="http://www.hardcodet.net/taskbar"
+        mc:Ignorable="d"
+        Title="KeySwitcher" 
+        Width="460" Height="333"
+        ResizeMode="NoResize"
+        Background="#0F0F12"
+        Foreground="#E4E4E7"
+        Loaded="MainWindow_Loaded"
+        WindowStartupLocation="CenterScreen">
+
+    <!-- Custom Window Styling for Dark/Modern theme -->
+    <Window.Resources>
+        <!-- TextBox Custom Template for premium look -->
+        <Style x:Key="ModernTextBoxStyle" TargetType="TextBox">
+            <Setter Property="Background" Value="#18181B"/>
+            <Setter Property="BorderBrush" Value="#27272A"/>
+            <Setter Property="Foreground" Value="#F4F4F5"/>
+            <Setter Property="CaretBrush" Value="#06B6D4"/>
+            <Setter Property="Padding" Value="10,8"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="border" 
+                                CornerRadius="6" 
+                                BorderThickness="{TemplateBinding BorderThickness}" 
+                                BorderBrush="{TemplateBinding BorderBrush}" 
+                                Background="{TemplateBinding Background}" 
+                                SnapsToDevicePixels="True">
+                            <ScrollViewer x:Name="PART_ContentHost" Focusable="false" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="true">
+                                <Setter TargetName="border" Property="BorderBrush" Value="#3F3F46"/>
+                            </Trigger>
+                            <Trigger Property="IsFocused" Value="true">
+                                <Setter TargetName="border" Property="BorderBrush" Value="#06B6D4"/>
+                                <Setter TargetName="border" Property="Background" Value="#141416"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- CheckBox Custom Template -->
+        <Style x:Key="ModernCheckBoxStyle" TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#D4D4D8"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <BulletDecorator Background="Transparent" SnapsToDevicePixels="true">
+                            <BulletDecorator.Bullet>
+                                <Border x:Name="columnHeaderBorder" 
+                                        Width="18" Height="18" 
+                                        CornerRadius="4" 
+                                        BorderThickness="2" 
+                                        BorderBrush="#3F3F46" 
+                                        Background="#18181B" 
+                                        Margin="0,0,8,0">
+                                    <Grid>
+                                        <Path x:Name="checkmark" 
+                                              Width="11" Height="11" 
+                                              Visibility="Collapsed" 
+                                              SnapsToDevicePixels="False" 
+                                              StrokeThickness="2" 
+                                              Stroke="#06B6D4" 
+                                              Stretch="Uniform" 
+                                              Data="M 1 5 L 4 8 L 10 1" />
+                                    </Grid>
+                                </Border>
+                            </BulletDecorator.Bullet>
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" 
+                                              Margin="{TemplateBinding Padding}" 
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" 
+                                              RecognizesAccessKey="True" 
+                                              SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
+                        </BulletDecorator>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="true">
+                                <Setter TargetName="checkmark" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="columnHeaderBorder" Property="BorderBrush" Value="#06B6D4"/>
+                                <Setter TargetName="columnHeaderBorder" Property="Background" Value="#083344"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="true">
+                                <Setter TargetName="columnHeaderBorder" Property="BorderBrush" Value="#06B6D4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Notify Icon -->
+        <tb:TaskbarIcon x:Name="MyNotifyIcon"
+                        ToolTipText="Key Switcher"
+                        IconSource="/ico/icon.ico"
+                        TrayMouseDoubleClick="MyNotifyIcon_TrayMouseDoubleClick">
+            <tb:TaskbarIcon.ContextMenu>
+                <ContextMenu Background="#18181B" Foreground="#E4E4E7" BorderBrush="#27272A">
+                    <MenuItem Header="Show" Click="MenuItem_Show_Click" />
+                    <Separator Background="#27272A" />
+                    <MenuItem Header="Exit" Click="MenuItem_Exit_Click" />
+                </ContextMenu>
+            </tb:TaskbarIcon.ContextMenu>
+        </tb:TaskbarIcon>
+
+        <!-- Header -->
+        <StackPanel Grid.Row="0" Margin="0,0,0,16">
+            <TextBlock Text="KeySwitcher" 
+                       FontWeight="Bold" 
+                       FontSize="20" 
+                       Foreground="#FFFFFF"/>
+            <TextBlock Text="Layout correction utility for selected text" 
+                       FontSize="12" 
+                       Foreground="#71717A" 
+                       Margin="0,2,0,0"/>
+        </StackPanel>
+
+        <!-- Hotkey settings block -->
+        <StackPanel Grid.Row="1" Margin="0,0,0,16">
+            <TextBlock Text="Hot key combination" 
+                       FontSize="13" 
+                       FontWeight="Medium" 
+                       Foreground="#A1A1AA"
+                       Margin="0,0,0,6"/>
+            <TextBox x:Name="BindSelectedTextBox" 
+                     Text="Click to set hot key..."
+                     IsReadOnly="True" 
+                     Focusable="False" 
+                     Cursor="Hand"
+                     Style="{StaticResource ModernTextBoxStyle}"
+                     PreviewMouseDown="BindSelectedTextBox_Click"/>
+        </StackPanel>
+
+        <!-- Options Row -->
+        <Grid Grid.Row="2" Margin="0,0,0,16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <CheckBox x:Name="IsChangeLanguage"
+                      Grid.Column="0"
+                      Content="  Change global input layout to target after switch"
+                      Style="{StaticResource ModernCheckBoxStyle}"
+                      VerticalAlignment="Center"
+                      Margin="6,0,0,0"
+                      Click="IsChangeLanguage_Click" />
+
+            <Button
+                    Content="Language Loop..."
+                    Padding="12,6"
+                    Background="#27272A"
+                    Foreground="#E4E4E7"
+                    BorderThickness="1"
+                    BorderBrush="#3F3F46"
+                    Click="LanguageSettings_Click"
+                    Cursor="Hand" Margin="6,43,174,-43">
+                <Button.Resources>
+                    <Style TargetType="Border">
+                        <Setter Property="CornerRadius" Value="4"/>
+                    </Style>
+                </Button.Resources>
+            </Button>
+        </Grid>
+
+        <!-- Status Panel -->
+        <Border Grid.Row="3" 
+                Background="#18181B" 
+                BorderBrush="#27272A" 
+                BorderThickness="1" 
+                CornerRadius="6" 
+                Padding="12,8"
+                VerticalAlignment="Bottom">
+            <Grid>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
+                    <TextBlock Text="Status:" 
+                               Foreground="#71717A" 
+                               FontSize="12"
+                               Margin="0,0,4,0"/>
+                    <TextBlock x:Name="StatusLabel" 
+                               Text="Idling..." 
+                               Foreground="#06B6D4" 
+                               FontWeight="SemiBold"
+                               FontSize="12"/>
+                </StackPanel>
+
+                <TextBlock Text="v1.1.0" 
+                           Foreground="#3F3F46" 
+                           FontSize="11" 
+                           HorizontalAlignment="Right" 
+                           VerticalAlignment="Center"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

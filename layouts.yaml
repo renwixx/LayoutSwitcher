@@ -1,0 +1,22 @@
+layouts:
+  - name: english
+    isBase: true
+    langIds: [0x0409] # US English
+
+  - name: russian
+    parent: english
+    langIds: [0x0419] # Russian
+    baseChars:   '`qwertyuiop[]asdfghjkl;''zxcvbnm,./~QWERTYUIOP{}ASDFGHJKL:"ZXCVBNM<>?@#$^&'
+    targetChars: 'ёйцукенгшщзхъфывапролджэячсмитьбю.ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,"№;:?'
+
+  - name: german
+    parent: english
+    langIds: [0x0407] # German
+    baseChars:   'yYzZ[];''\/{}:"|<>?`-=~@#^&*()_+'
+    targetChars: 'zZyYü+öä#-Ü*ÖÄ'';:_^ß´°"§&/()=?`'
+
+  - name: ukrainian
+    parent: russian
+    langIds: [0x0422] # Ukrainian
+    baseChars:   "ыъэёЫЪЭЁ"
+    targetChars: "іїє'ІЇЄ'"
