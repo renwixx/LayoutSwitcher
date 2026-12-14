@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -174,8 +173,6 @@ namespace Switcher.Services {
 
 				await Task.Delay(60);
 				await WaitForClipboardUnlockedAsync(maxWaitMs: 120);
-
-				SelectLastInputCharacters(convertedText);
 
 				if (changeLanguage && (targetHkl != IntPtr.Zero || targetLangId != 0))
 					ChangeKeyboardLayout(activeWindow, targetLangId, targetHkl);
@@ -511,28 +508,6 @@ namespace Switcher.Services {
 				(GetAsyncKeyState(0x5C) & 0x8000) != 0;
 		}
 
-		private static void SelectLastInputCharacters(string text) {
-			// Normalize CRLF to LF because text editors traverse a line break with a single arrow keystroke.
-			// StringInfo counts grapheme clusters (surrogates and combining diacritics collapse to 1 each).
-			string normalized = text.Replace("\r\n", "\n");
-			int count = new StringInfo(normalized).LengthInTextElements;
-			if (count <= 0 || count > 300)
-				return;
-
-			var inputs = new List<INPUT>(count * 2 + 2) {
-				CreateInput(VK_SHIFT, isKeyUp: false)
-			};
-
-			for (int i = 0; i < count; i++) {
-				inputs.Add(CreateInput(VK_LEFT, isKeyUp: false, isExtended: true));
-				inputs.Add(CreateInput(VK_LEFT, isKeyUp: true, isExtended: true));
-			}
-
-			inputs.Add(CreateInput(VK_SHIFT, isKeyUp: true));
-
-			_ = SendInput((uint)inputs.Count, [.. inputs], Marshal.SizeOf<INPUT>());
-		}
-
 		private static IntPtr GetFocusedOrForegroundWindow(out uint threadId) {
 			IntPtr foreground = GetForegroundWindow();
 			if (foreground == IntPtr.Zero) {
@@ -589,10 +564,8 @@ namespace Switcher.Services {
 		private const byte VK_SHIFT = 0x10;
 		private const byte VK_CONTROL = 0x11;
 		private const byte VK_MENU = 0x12;
-		private const byte VK_LEFT = 0x25;
 		private const byte VK_C = 0x43;
 		private const byte VK_V = 0x56;
-		private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
 		private const uint KEYEVENTF_KEYUP = 0x0002;
 		private const uint WM_INPUTLANGCHANGEREQUEST = 0x0050;
 		private const uint INPUT_KEYBOARD = 1;
@@ -676,15 +649,14 @@ namespace Switcher.Services {
 			public int TokenIsElevated;
 		}
 
-		private static INPUT CreateInput(ushort vk, bool isKeyUp, bool isExtended = false) {
-			uint flags = (isKeyUp ? KEYEVENTF_KEYUP : 0) | (isExtended ? KEYEVENTF_EXTENDEDKEY : 0);
+		private static INPUT CreateInput(ushort vk, bool isKeyUp) {
 			return new INPUT {
 				type = INPUT_KEYBOARD,
 				u = new InputUnion {
 					ki = new KEYBDINPUT {
 						wVk = vk,
 						wScan = (ushort)MapVirtualKey(vk, MAPVK_VK_TO_VSC),
-						dwFlags = flags,
+						dwFlags = isKeyUp ? KEYEVENTF_KEYUP : 0,
 						dwExtraInfo = KeyboardHookService.NativeInputMarker
 					}
 				}

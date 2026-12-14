@@ -50,6 +50,7 @@
         <Style x:Key="ModernCheckBoxStyle" TargetType="CheckBox">
             <Setter Property="Foreground" Value="#D4D4D8"/>
             <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Padding" Value="8,0,0,0"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="Template">
@@ -62,8 +63,7 @@
                                         CornerRadius="4"
                                         BorderThickness="2"
                                         BorderBrush="#3F3F46"
-                                        Background="#18181B"
-                                        Margin="0,0,8,0">
+                                        Background="#18181B">
                                     <Grid>
                                         <Path x:Name="checkmark"
                                               Width="11" Height="11"
