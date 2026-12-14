@@ -9,6 +9,7 @@
     <Version>1.2.0</Version>
     <ApplicationIcon>ico\icon.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Switcher.Tests\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
