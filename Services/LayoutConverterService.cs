@@ -1,5 +1,8 @@
+using Microsoft.Win32;
 using Switcher.Models;
+using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
@@ -7,9 +10,11 @@ using YamlDotNet.Serialization.NamingConventions;
 namespace Switcher.Services {
 	public class CompiledLayout {
 		public string Name { get; set; } = "";
+		public string DisplayCode { get; set; } = "";
 		public List<int> LangIds { get; set; } = [];
-		public Dictionary<char, char> EnToLayout { get; set; } = [];
-		public Dictionary<char, char> LayoutToEn { get; set; } = [];
+		public List<IntPtr> Hkls { get; set; } = [];
+		public Dictionary<char, char> BaseToLayout { get; set; } = [];
+		public Dictionary<char, char> LayoutToBase { get; set; } = [];
 	}
 
 	public class LayoutConverterService {
@@ -20,23 +25,114 @@ namespace Switcher.Services {
 			"layouts.yaml"
 		);
 
+		private static readonly (uint ScanCode, char Unshifted, char Shifted)[] StandardKeyMap = [
+			(0x29, '`', '~'),
+			(0x02, '1', '!'),
+			(0x03, '2', '@'),
+			(0x04, '3', '#'),
+			(0x05, '4', '$'),
+			(0x06, '5', '%'),
+			(0x07, '6', '^'),
+			(0x08, '7', '&'),
+			(0x09, '8', '*'),
+			(0x0A, '9', '('),
+			(0x0B, '0', ')'),
+			(0x0C, '-', '_'),
+			(0x0D, '=', '+'),
+			(0x10, 'q', 'Q'),
+			(0x11, 'w', 'W'),
+			(0x12, 'e', 'E'),
+			(0x13, 'r', 'R'),
+			(0x14, 't', 'T'),
+			(0x15, 'y', 'Y'),
+			(0x16, 'u', 'U'),
+			(0x17, 'i', 'I'),
+			(0x18, 'o', 'O'),
+			(0x19, 'p', 'P'),
+			(0x1A, '[', '{'),
+			(0x1B, ']', '}'),
+			(0x2B, '\\', '|'),
+			(0x1E, 'a', 'A'),
+			(0x1F, 's', 'S'),
+			(0x20, 'd', 'D'),
+			(0x21, 'f', 'F'),
+			(0x22, 'g', 'G'),
+			(0x23, 'h', 'H'),
+			(0x24, 'j', 'J'),
+			(0x25, 'k', 'K'),
+			(0x26, 'l', 'L'),
+			(0x27, ';', ':'),
+			(0x28, '\'', '"'),
+			(0x2C, 'z', 'Z'),
+			(0x2D, 'x', 'X'),
+			(0x2E, 'c', 'C'),
+			(0x2F, 'v', 'V'),
+			(0x30, 'b', 'B'),
+			(0x31, 'n', 'N'),
+			(0x32, 'm', 'M'),
+			(0x33, ',', '<'),
+			(0x34, '.', '>'),
+			(0x35, '/', '?'),
+			// ISO OEM_102 key (between Left Shift and Z on European keyboards)
+			(0x56, '\uE056', '\uE156'),
+			(0x39, ' ', ' ')
+		];
+
 		private readonly Dictionary<string, CompiledLayout> _compiledLayouts = new(StringComparer.OrdinalIgnoreCase);
+		private readonly List<string> _loadWarnings = [];
 		private CompiledLayout _baseLayout = new();
 
 		public IEnumerable<string> AvailableLayouts => _compiledLayouts.Keys;
 		public string BaseLayoutName => _baseLayout.Name;
+		public IReadOnlyList<string> LoadWarnings => _loadWarnings;
 
-		public LayoutConverterService() {
-			LoadAndCompileLayouts();
+		public LayoutConverterService(bool loadSystemLayouts = true, string? layoutsPath = null) {
+			LoadAndCompileLayouts(loadSystemLayouts, layoutsPath);
 		}
 
-		private void LoadAndCompileLayouts() {
+		internal LayoutConverterService(List<LayoutDefinition> definitions) {
+			Compile(definitions);
+		}
+
+		public string GetDisplayCode(string layoutName) {
+			if (_compiledLayouts.TryGetValue(layoutName, out var layout) && !string.IsNullOrWhiteSpace(layout.DisplayCode))
+				return layout.DisplayCode;
+
+			return MakeDefaultDisplayCode(layoutName);
+		}
+
+		public List<string> SanitizeLayoutLoop(IEnumerable<string>? loop) {
+			var valid = new List<string>();
+			if (loop != null) {
+				foreach (var name in loop) {
+					if (_compiledLayouts.TryGetValue(name, out var layout) &&
+						!valid.Contains(layout.Name, StringComparer.OrdinalIgnoreCase)) {
+						valid.Add(layout.Name);
+					}
+				}
+			}
+
+			if (valid.Count < 2) {
+				foreach (var name in _compiledLayouts.Keys) {
+					if (!valid.Contains(name, StringComparer.OrdinalIgnoreCase))
+						valid.Add(name);
+					if (valid.Count >= 2)
+						break;
+				}
+			}
+
+			return valid;
+		}
+
+		private void LoadAndCompileLayouts(bool loadSystemLayouts, string? customPath) {
 			List<LayoutDefinition> definitions;
 
 			try {
-				string? path = File.Exists(LocalLayoutsPath)
-					? LocalLayoutsPath
-					: File.Exists(AppDataLayoutsPath) ? AppDataLayoutsPath : null;
+				string? path = customPath != null
+					? (File.Exists(customPath) ? customPath : null)
+					: File.Exists(AppDataLayoutsPath)
+						? AppDataLayoutsPath
+						: File.Exists(LocalLayoutsPath) ? LocalLayoutsPath : null;
 
 				if (path != null) {
 					var deserializer = new DeserializerBuilder()
@@ -46,38 +142,82 @@ namespace Switcher.Services {
 
 					var content = File.ReadAllText(path);
 					var container = deserializer.Deserialize<LayoutContainer>(content);
-					definitions = container?.Layouts is { Count: > 0 } ? container.Layouts : GetFallbackDefinitions();
+					if (container?.Layouts is { Count: > 0 }) {
+						definitions = container.Layouts;
+					} else {
+						AddWarning($"layouts.yaml at '{path}' contains no layouts; using built-in defaults.");
+						definitions = GetFallbackDefinitions();
+					}
 				} else {
 					definitions = GetFallbackDefinitions();
-					SaveDefaultLayoutsFile(definitions);
+					if (customPath == null)
+						SaveDefaultLayoutsFile(definitions);
 				}
-			} catch (Exception) {
+			} catch (Exception ex) {
+				LogService.Error("Failed to parse layouts.yaml", ex);
+				AddWarning($"Failed to parse layouts.yaml ({ex.Message}); using built-in defaults.");
 				definitions = GetFallbackDefinitions();
 			}
 
 			Compile(definitions);
+
+			if (loadSystemLayouts)
+				OverlayInstalledWindowsLayouts();
 		}
 
 		private void Compile(List<LayoutDefinition> definitions) {
 			_compiledLayouts.Clear();
 
-			var baseDef = definitions.FirstOrDefault(d => d.IsBase) ?? definitions.FirstOrDefault();
+			var validated = new List<LayoutDefinition>();
+			var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			int baseCount = 0;
+
+			foreach (var def in definitions) {
+				if (string.IsNullOrWhiteSpace(def.Name)) {
+					AddWarning("Skipped layout with empty name in layouts.yaml.");
+					continue;
+				}
+
+				if (!seenNames.Add(def.Name)) {
+					AddWarning($"Skipped duplicate layout '{def.Name}' in layouts.yaml.");
+					continue;
+				}
+
+				if (def.IsBase) {
+					baseCount++;
+					if (baseCount > 1)
+						AddWarning($"Multiple layouts marked isBase=true; ignoring isBase on '{def.Name}'.");
+				}
+
+				if (def.BaseChars.Length != def.TargetChars.Length) {
+					AddWarning(
+						$"Layout '{def.Name}' has mismatched baseChars ({def.BaseChars.Length}) and targetChars ({def.TargetChars.Length}); truncating to shorter length."
+					);
+				}
+
+				validated.Add(def);
+			}
+
+			var baseDef = validated.FirstOrDefault(d => d.IsBase) ?? validated.FirstOrDefault();
 			if (baseDef == null)
 				return;
 
 			_baseLayout = new CompiledLayout {
 				Name = baseDef.Name,
-				LangIds = baseDef.LangIds
+				DisplayCode = string.IsNullOrWhiteSpace(baseDef.DisplayCode)
+					? MakeDefaultDisplayCode(baseDef.Name)
+					: baseDef.DisplayCode.Trim().ToUpperInvariant(),
+				LangIds = [.. baseDef.LangIds]
 			};
 
 			for (char c = (char)32; c <= (char)126; c++) {
-				_baseLayout.EnToLayout[c] = c;
-				_baseLayout.LayoutToEn[c] = c;
+				_baseLayout.BaseToLayout[c] = c;
+				_baseLayout.LayoutToBase[c] = c;
 			}
 
 			_compiledLayouts[baseDef.Name] = _baseLayout;
 
-			var remaining = definitions.Where(d => d != baseDef).ToList();
+			var remaining = validated.Where(d => d != baseDef).ToList();
 			int prevCount = -1;
 
 			while (remaining.Count > 0 && remaining.Count != prevCount) {
@@ -94,14 +234,22 @@ namespace Switcher.Services {
 					}
 				}
 			}
+
+			if (remaining.Count > 0) {
+				string skipped = string.Join(", ", remaining.Select(r => $"{r.Name} (parent: {r.Parent})"));
+				AddWarning($"Skipped layouts with unresolved or cyclic parent: {skipped}.");
+			}
 		}
 
 		private static CompiledLayout CompileLayout(LayoutDefinition def, CompiledLayout parent) {
 			var compiled = new CompiledLayout {
 				Name = def.Name,
-				LangIds = def.LangIds,
-				EnToLayout = new Dictionary<char, char>(parent.EnToLayout),
-				LayoutToEn = new Dictionary<char, char>(parent.LayoutToEn)
+				DisplayCode = string.IsNullOrWhiteSpace(def.DisplayCode)
+					? MakeDefaultDisplayCode(def.Name)
+					: def.DisplayCode.Trim().ToUpperInvariant(),
+				LangIds = [.. def.LangIds],
+				BaseToLayout = new Dictionary<char, char>(parent.BaseToLayout),
+				LayoutToBase = new Dictionary<char, char>(parent.LayoutToBase)
 			};
 
 			int minLen = Math.Min(def.BaseChars.Length, def.TargetChars.Length);
@@ -109,29 +257,225 @@ namespace Switcher.Services {
 				char parentChar = def.BaseChars[i];
 				char childChar = def.TargetChars[i];
 
-				if (parent.LayoutToEn.TryGetValue(parentChar, out char enChar))
-					compiled.EnToLayout[enChar] = childChar;
+				if (parent.LayoutToBase.TryGetValue(parentChar, out char baseChar))
+					compiled.BaseToLayout[baseChar] = childChar;
 				else
-					compiled.EnToLayout[parentChar] = childChar;
+					compiled.BaseToLayout[parentChar] = childChar;
 			}
 
-			compiled.LayoutToEn.Clear();
-			foreach (var kvp in compiled.EnToLayout)
-				compiled.LayoutToEn.TryAdd(kvp.Value, kvp.Key);
+			compiled.LayoutToBase.Clear();
+			foreach (var kvp in compiled.BaseToLayout)
+				compiled.LayoutToBase.TryAdd(kvp.Value, kvp.Key);
 
 			return compiled;
 		}
 
-		public string? GetLayoutNameByLangId(ushort langId) {
-			foreach (var layout in _compiledLayouts)
-				if (layout.Value.LangIds.Contains(langId))
-					return layout.Key;
+		// Extracts exact physical-key mappings from installed Windows keyboard layouts (HKLs)
+		// so non-standard variants (Dvorak, Colemak, Russian Typewriter, Ukrainian Legacy, etc.) work automatically.
+		private void OverlayInstalledWindowsLayouts() {
+			try {
+				int count = GetKeyboardLayoutList(0, null);
+				if (count <= 0)
+					return;
+
+				var hkls = new IntPtr[count];
+				int fetched = GetKeyboardLayoutList(count, hkls);
+				var boundLayouts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+				for (int i = 0; i < fetched; i++) {
+					IntPtr hkl = hkls[i];
+					ushort langId = (ushort)(hkl.ToInt64() & 0xFFFF);
+
+					var (baseToLayout, layoutToBase) = ExtractHklCharacterMap(hkl);
+					if (baseToLayout.Count < 20)
+						continue;
+
+					CompiledLayout? existing = FindUnboundLayoutByLangId(langId, boundLayouts);
+					if (existing != null) {
+						existing.BaseToLayout = baseToLayout;
+						existing.LayoutToBase = layoutToBase;
+						if (!existing.LangIds.Contains(langId))
+							existing.LangIds.Add(langId);
+						if (!existing.Hkls.Contains(hkl))
+							existing.Hkls.Add(hkl);
+						boundLayouts.Add(existing.Name);
+						LogService.Info($"Bound system HKL 0x{hkl.ToInt64():X8} to layout '{existing.Name}' ({baseToLayout.Count} chars)");
+					} else {
+						var (name, code) = BuildSystemLayoutIdentity(hkl, langId);
+						var dynamicLayout = new CompiledLayout {
+							Name = name,
+							DisplayCode = code,
+							LangIds = [langId],
+							Hkls = [hkl],
+							BaseToLayout = baseToLayout,
+							LayoutToBase = layoutToBase
+						};
+						_compiledLayouts[name] = dynamicLayout;
+						boundLayouts.Add(name);
+						LogService.Info($"Registered dynamic system layout '{name}' (code={code}, HKL=0x{hkl.ToInt64():X8})");
+					}
+				}
+			} catch (Exception ex) {
+				LogService.Error("Failed to enumerate installed Windows keyboard layouts", ex);
+			}
+		}
+
+		private CompiledLayout? FindUnboundLayoutByLangId(ushort langId, HashSet<string> boundLayouts) {
+			foreach (var kvp in _compiledLayouts) {
+				if (!boundLayouts.Contains(kvp.Key) && kvp.Value.LangIds.Contains(langId))
+					return kvp.Value;
+			}
 
 			ushort primary = (ushort)(langId & 0x03FF);
-			foreach (var layout in _compiledLayouts)
-				foreach (int id in layout.Value.LangIds)
+			foreach (var kvp in _compiledLayouts) {
+				if (boundLayouts.Contains(kvp.Key))
+					continue;
+				foreach (int id in kvp.Value.LangIds) {
+					if ((id & 0x03FF) == primary)
+						return kvp.Value;
+				}
+			}
+
+			return null;
+		}
+
+		private (string Name, string DisplayCode) BuildSystemLayoutIdentity(IntPtr hkl, ushort langId) {
+			string baseName = $"layout_{langId:x4}";
+			string displayCode = "??";
+
+			try {
+				var culture = CultureInfo.GetCultureInfo(langId);
+				string langName = culture.IsNeutralCulture ? culture.EnglishName : culture.Parent.EnglishName;
+				if (!string.IsNullOrWhiteSpace(langName))
+					baseName = langName.ToLowerInvariant();
+
+				if (!string.IsNullOrWhiteSpace(culture.TwoLetterISOLanguageName))
+					displayCode = culture.TwoLetterISOLanguageName.ToUpperInvariant();
+			} catch (CultureNotFoundException) {
+			}
+
+			if (!_compiledLayouts.ContainsKey(baseName))
+				return (baseName, displayCode);
+
+			string? variant = ResolveLayoutVariantName(hkl, langId);
+			string candidate = !string.IsNullOrWhiteSpace(variant)
+				? $"{baseName} ({variant.ToLowerInvariant()})"
+				: $"{baseName} ({((hkl.ToInt64() >> 16) & 0xFFFF):x4})";
+
+			int suffix = 2;
+			string uniqueName = candidate;
+			while (_compiledLayouts.ContainsKey(uniqueName)) {
+				uniqueName = $"{candidate} #{suffix}";
+				suffix++;
+			}
+
+			return (uniqueName, displayCode);
+		}
+
+		private static string? ResolveLayoutVariantName(IntPtr hkl, ushort langId) {
+			try {
+				ushort hiWord = (ushort)((hkl.ToInt64() >> 16) & 0xFFFF);
+				const string layoutsKeyPath = @"SYSTEM\CurrentControlSet\Control\Keyboard Layouts";
+				using var root = Registry.LocalMachine.OpenSubKey(layoutsKeyPath);
+				if (root == null)
+					return null;
+
+				if ((hiWord & 0xF000) == 0xF000) {
+					string targetLayoutId = (hiWord & 0x0FFF).ToString("X4");
+					foreach (string subName in root.GetSubKeyNames()) {
+						using var sub = root.OpenSubKey(subName);
+						if (string.Equals(sub?.GetValue("Layout Id") as string, targetLayoutId, StringComparison.OrdinalIgnoreCase))
+							return sub?.GetValue("Layout Text") as string;
+					}
+				} else {
+					string[] candidateKlids = [
+						$"{hiWord:X4}{langId:X4}",
+						$"0000{hiWord:X4}",
+						$"0000{langId:X4}"
+					];
+					foreach (string klid in candidateKlids) {
+						using var sub = root.OpenSubKey(klid);
+						if (sub?.GetValue("Layout Text") is string text && !string.IsNullOrWhiteSpace(text))
+							return text;
+					}
+				}
+			} catch (Exception) {
+			}
+
+			return null;
+		}
+
+		private static (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase) ExtractHklCharacterMap(IntPtr hkl) {
+			var baseToLayout = new Dictionary<char, char>(StandardKeyMap.Length * 2);
+			var unshiftedState = new byte[256];
+			var shiftedState = new byte[256];
+			shiftedState[VK_SHIFT] = 0x80;
+			var buffer = new StringBuilder(8);
+
+			foreach (var (scanCode, baseUnshifted, baseShifted) in StandardKeyMap) {
+				if (scanCode == 0x39) {
+					baseToLayout[' '] = ' ';
+					continue;
+				}
+
+				uint vk = MapVirtualKeyEx(scanCode, MAPVK_VSC_TO_VK_EX, hkl);
+				if (vk == 0)
+					continue;
+
+				if (TryQueryChar(vk, scanCode, unshiftedState, buffer, hkl, out char unshiftedChar))
+					baseToLayout[baseUnshifted] = unshiftedChar;
+
+				if (TryQueryChar(vk, scanCode, shiftedState, buffer, hkl, out char shiftedChar))
+					baseToLayout[baseShifted] = shiftedChar;
+			}
+
+			var layoutToBase = new Dictionary<char, char>(baseToLayout.Count);
+			foreach (var kvp in baseToLayout)
+				layoutToBase.TryAdd(kvp.Value, kvp.Key);
+
+			return (baseToLayout, layoutToBase);
+		}
+
+		private static bool TryQueryChar(uint vk, uint scanCode, byte[] keyState, StringBuilder buffer, IntPtr hkl, out char result) {
+			result = '\0';
+			buffer.Clear();
+
+			// Bit 2 (0x04) tells Windows 10 1607+ not to mutate dead-key keyboard state.
+			int rc = ToUnicodeEx(vk, scanCode, keyState, buffer, buffer.Capacity, 0x04, hkl);
+			if ((rc == 1 || rc == -1) && buffer.Length > 0 && !char.IsControl(buffer[0])) {
+				result = buffer[0];
+				return true;
+			}
+
+			return false;
+		}
+
+		public string? GetLayoutNameByHkl(IntPtr hkl) {
+			if (hkl == IntPtr.Zero)
+				return null;
+
+			foreach (var layout in _compiledLayouts) {
+				if (layout.Value.Hkls.Contains(hkl))
+					return layout.Key;
+			}
+
+			ushort langId = (ushort)(hkl.ToInt64() & 0xFFFF);
+			return GetLayoutNameByLangId(langId);
+		}
+
+		public string? GetLayoutNameByLangId(ushort langId) {
+			foreach (var layout in _compiledLayouts) {
+				if (layout.Value.LangIds.Contains(langId))
+					return layout.Key;
+			}
+
+			ushort primary = (ushort)(langId & 0x03FF);
+			foreach (var layout in _compiledLayouts) {
+				foreach (int id in layout.Value.LangIds) {
 					if ((id & 0x03FF) == primary)
 						return layout.Key;
+				}
+			}
 
 			return null;
 		}
@@ -142,8 +486,18 @@ namespace Switcher.Services {
 			out ushort targetLangId,
 			IEnumerable<string>? activeLayouts = null,
 			string? currentLayoutName = null
+		) => ConvertToTarget(input, targetLayoutName, out targetLangId, out _, activeLayouts, currentLayoutName);
+
+		public string ConvertToTarget(
+			string input,
+			string targetLayoutName,
+			out ushort targetLangId,
+			out IntPtr targetHkl,
+			IEnumerable<string>? activeLayouts = null,
+			string? currentLayoutName = null
 		) {
 			targetLangId = 0;
+			targetHkl = IntPtr.Zero;
 
 			if (string.IsNullOrEmpty(input) || _compiledLayouts.Count <= 1 || string.IsNullOrEmpty(targetLayoutName))
 				return input;
@@ -154,11 +508,54 @@ namespace Switcher.Services {
 			if (targetLayout.LangIds.Count > 0)
 				targetLangId = (ushort)targetLayout.LangIds[0];
 
+			if (targetLayout.Hkls.Count > 0)
+				targetHkl = targetLayout.Hkls[0];
+
+			var candidates = BuildCandidates(activeLayouts, targetLayout);
+			bool targetIsCurrentLayout = currentLayoutName != null &&
+				string.Equals(targetLayout.Name, currentLayoutName, StringComparison.OrdinalIgnoreCase);
+
+			// Whole-text dominant non-target layout serves as a soft tie-breaker when individual
+			// words are ambiguous between two non-target Latin layouts (e.g. "über zpsr").
+			CompiledLayout? wholeTextSource = DetectDominantNonTarget(input, candidates, targetLayout);
+
+			var result = new StringBuilder(input.Length);
+			int i = 0;
+			while (i < input.Length) {
+				if (char.IsWhiteSpace(input[i])) {
+					int wsStart = i;
+					while (i < input.Length && char.IsWhiteSpace(input[i]))
+						i++;
+					result.Append(input, wsStart, i - wsStart);
+					continue;
+				}
+
+				int tokenStart = i;
+				while (i < input.Length && !char.IsWhiteSpace(input[i]))
+					i++;
+
+				string token = input.Substring(tokenStart, i - tokenStart);
+				string convertedToken = ConvertToken(
+					token,
+					candidates,
+					targetLayout,
+					currentLayoutName,
+					targetIsCurrentLayout,
+					wholeTextSource
+				);
+				result.Append(convertedToken);
+			}
+
+			return result.ToString();
+		}
+
+		private List<CompiledLayout> BuildCandidates(IEnumerable<string>? activeLayouts, CompiledLayout targetLayout) {
 			var candidates = new List<CompiledLayout>();
 			if (activeLayouts != null) {
-				foreach (var name in activeLayouts)
+				foreach (var name in activeLayouts) {
 					if (_compiledLayouts.TryGetValue(name, out var l) && !candidates.Contains(l))
 						candidates.Add(l);
+				}
 
 				if (!candidates.Contains(targetLayout))
 					candidates.Add(targetLayout);
@@ -167,88 +564,162 @@ namespace Switcher.Services {
 			if (candidates.Count < 2)
 				candidates = [.. _compiledLayouts.Values];
 
-			// Exclusivity-weighted scoring:
-			// chars shared by many layouts (digits, space) get fractional weight 1/k,
-			// chars unique to one layout get full weight 1.0 — eliminates base-layout bias.
-			int sampleLength = Math.Min(input.Length, 100);
-			var charCoverage = new Dictionary<char, int>(sampleLength);
-			for (int i = 0; i < sampleLength; i++) {
-				char c = input[i];
-				if (!charCoverage.ContainsKey(c)) {
-					int count = 0;
-					foreach (var l in candidates)
-						if (l.LayoutToEn.ContainsKey(c))
-							count++;
-					charCoverage[c] = count;
+			return candidates;
+		}
+
+		private CompiledLayout? DetectDominantNonTarget(
+			string input,
+			List<CompiledLayout> candidates,
+			CompiledLayout targetLayout
+		) {
+			int sampleLen = Math.Min(input.Length, 200);
+			var coverage = ComputeCharCoverage(input, sampleLen, candidates);
+
+			CompiledLayout? best = null;
+			double bestScore = 0;
+			double secondScore = 0;
+
+			foreach (var layout in candidates) {
+				if (layout == targetLayout)
+					continue;
+
+				double score = ScoreSpan(input, sampleLen, layout, coverage);
+				if (score > bestScore + 1e-9) {
+					secondScore = bestScore;
+					bestScore = score;
+					best = layout;
+				} else if (score > secondScore + 1e-9) {
+					secondScore = score;
 				}
 			}
 
+			// Only use whole-text context when one non-target layout strictly beats every other non-target layout.
+			return best != null && bestScore > secondScore + 1e-9 ? best : null;
+		}
+
+		private string ConvertToken(
+			string token,
+			List<CompiledLayout> candidates,
+			CompiledLayout targetLayout,
+			string? currentLayoutName,
+			bool targetIsCurrentLayout,
+			CompiledLayout? wholeTextSource
+		) {
+			int sampleLen = Math.Min(token.Length, 100);
+			var charCoverage = ComputeCharCoverage(token, sampleLen, candidates);
+
 			CompiledLayout? detectedSourceLayout = null;
 			double maxScore = 0;
+			int bestTieRank = -1;
 			double targetScore = 0;
 
 			foreach (var layout in candidates) {
-				double score = 0;
-				for (int i = 0; i < sampleLength; i++) {
-					char c = input[i];
-					int coverage = charCoverage[c];
-					// coverage == 0 means no layout recognises the char — skip
-					if (coverage > 0 && layout.LayoutToEn.ContainsKey(c))
-						score += 1.0 / coverage;
-				}
-
+				double score = ScoreSpan(token, sampleLen, layout, charCoverage);
 				if (layout == targetLayout) {
 					targetScore = score;
 					continue;
 				}
 
-				bool isCurrentWindowLayout = currentLayoutName != null &&
-					string.Equals(layout.Name, currentLayoutName, StringComparison.OrdinalIgnoreCase);
+				if (score <= 0)
+					continue;
 
-				if (score > maxScore + 1e-9 || (score > 0 && Math.Abs(score - maxScore) <= 1e-9 && isCurrentWindowLayout)) {
+				int tieRank = GetTieBreakRank(layout, currentLayoutName, wholeTextSource);
+				if (score > maxScore + 1e-9 || (Math.Abs(score - maxScore) <= 1e-9 && tieRank > bestTieRank)) {
 					maxScore = score;
+					bestTieRank = tieRank;
 					detectedSourceLayout = layout;
 				}
 			}
 
-			// If no source layout scored, or target layout scored strictly higher than all other candidates — leave unchanged
-			if (detectedSourceLayout == null || maxScore <= 0 || targetScore > maxScore + 1e-9)
-				return input;
+			if (detectedSourceLayout == null || maxScore <= 0)
+				return token;
 
-			string englishText = input;
-			if (detectedSourceLayout != _baseLayout)
-				englishText = Translate(input, detectedSourceLayout.LayoutToEn);
+			if (targetScore > maxScore + 1e-9)
+				return token;
 
-			string finalText = englishText;
-			if (targetLayout != _baseLayout)
-				finalText = Translate(englishText, targetLayout.EnToLayout);
+			if (Math.Abs(targetScore - maxScore) <= 1e-9 && targetIsCurrentLayout)
+				return token;
 
-			return finalText;
+			string baseText = Translate(token, detectedSourceLayout.LayoutToBase);
+			return Translate(baseText, targetLayout.BaseToLayout);
+		}
+
+		private int GetTieBreakRank(CompiledLayout layout, string? currentLayoutName, CompiledLayout? wholeTextSource) {
+			int rank = 0;
+			if (currentLayoutName != null && string.Equals(layout.Name, currentLayoutName, StringComparison.OrdinalIgnoreCase))
+				rank += 4;
+			if (layout == wholeTextSource)
+				rank += 2;
+			if (layout == _baseLayout)
+				rank += 1;
+			return rank;
+		}
+
+		private static Dictionary<char, int> ComputeCharCoverage(string text, int length, List<CompiledLayout> candidates) {
+			var coverage = new Dictionary<char, int>(length);
+			for (int i = 0; i < length; i++) {
+				char c = text[i];
+				if (char.IsWhiteSpace(c) || coverage.ContainsKey(c))
+					continue;
+
+				int count = 0;
+				foreach (var l in candidates) {
+					if (l.LayoutToBase.ContainsKey(c))
+						count++;
+				}
+				coverage[c] = count;
+			}
+			return coverage;
+		}
+
+		private static double ScoreSpan(string text, int length, CompiledLayout layout, Dictionary<char, int> coverage) {
+			double score = 0;
+			for (int i = 0; i < length; i++) {
+				char c = text[i];
+				if (coverage.TryGetValue(c, out int cov) && cov > 0 && layout.LayoutToBase.ContainsKey(c))
+					score += 1.0 / cov;
+			}
+			return score;
 		}
 
 		private static string Translate(string input, Dictionary<char, char> map) {
 			var sb = new StringBuilder(input.Length);
-			foreach (char c in input)
+			foreach (char c in input) {
 				if (map.TryGetValue(c, out char converted))
 					sb.Append(converted);
 				else
 					sb.Append(c);
-
+			}
 			return sb.ToString();
 		}
 
-		private static List<LayoutDefinition> GetFallbackDefinitions() {
+		private void AddWarning(string message) {
+			_loadWarnings.Add(message);
+			LogService.Warn(message);
+		}
+
+		private static string MakeDefaultDisplayCode(string name) {
+			if (string.IsNullOrWhiteSpace(name))
+				return "??";
+
+			string clean = name.Trim();
+			return clean.Length <= 2 ? clean.ToUpperInvariant() : clean[..2].ToUpperInvariant();
+		}
+
+		internal static List<LayoutDefinition> GetFallbackDefinitions() {
 			return [
-				new() { Name = "english", IsBase = true, LangIds = [0x0409] },
+				new() { Name = "english", DisplayCode = "EN", IsBase = true, LangIds = [0x0409] },
 				new() {
 					Name = "russian",
+					DisplayCode = "RU",
 					Parent = "english",
 					LangIds = [0x0419],
-					BaseChars = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./~QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>?@#$^&",
-					TargetChars = "ёйцукенгшщзхъфывапролджэячсмитьбю.ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,\"№;:?"
+					BaseChars = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./~QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>?@#$^&|",
+					TargetChars = "ёйцукенгшщзхъфывапролджэячсмитьбю.ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,\"№;:?/"
 				},
 				new() {
 					Name = "german",
+					DisplayCode = "DE",
 					Parent = "english",
 					LangIds = [0x0407],
 					BaseChars = "yYzZ[];'\\/{}:\"|<>?`-=~@#^&*()_+",
@@ -256,9 +727,10 @@ namespace Switcher.Services {
 				},
 				new() {
 					Name = "ukrainian",
+					DisplayCode = "UA",
 					Parent = "russian",
 					LangIds = [0x0422],
-					BaseChars = "ыъэёЫЪЭЁ\\|",
+					BaseChars = "ыъэёЫЪЭЁ\\/",
 					TargetChars = "іїє'ІЇЄ₴ґҐ"
 				}
 			];
@@ -273,15 +745,33 @@ namespace Switcher.Services {
 
 				var container = new LayoutContainer { Layouts = definitions };
 				var yaml = serializer.Serialize(container);
-				try {
-					File.WriteAllText(LocalLayoutsPath, yaml);
-				} catch (Exception) {
-					var dir = Path.GetDirectoryName(AppDataLayoutsPath)!;
-					Directory.CreateDirectory(dir);
-					File.WriteAllText(AppDataLayoutsPath, yaml);
-				}
-			} catch (Exception) {
+
+				string dir = Path.GetDirectoryName(AppDataLayoutsPath)!;
+				Directory.CreateDirectory(dir);
+				File.WriteAllText(AppDataLayoutsPath, yaml);
+			} catch (Exception ex) {
+				LogService.Error("Failed to save default layouts.yaml", ex);
 			}
 		}
+
+		private const byte VK_SHIFT = 0x10;
+		private const uint MAPVK_VSC_TO_VK_EX = 3;
+
+		[DllImport("user32.dll")]
+		private static extern int GetKeyboardLayoutList(int nBuff, IntPtr[]? lpList);
+
+		[DllImport("user32.dll")]
+		private static extern uint MapVirtualKeyEx(uint uCode, uint uMapType, IntPtr dwhkl);
+
+		[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+		private static extern int ToUnicodeEx(
+			uint wVirtKey,
+			uint wScanCode,
+			byte[] lpKeyState,
+			[Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pwszBuff,
+			int cchBuff,
+			uint wFlags,
+			IntPtr dwhkl
+		);
 	}
 }
