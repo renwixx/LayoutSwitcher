@@ -511,7 +511,10 @@ namespace Switcher.Services {
 			if (targetLayout.Hkls.Count > 0)
 				targetHkl = targetLayout.Hkls[0];
 
-			var candidates = BuildCandidates(activeLayouts, targetLayout);
+			var candidates = BuildCandidates(activeLayouts, targetLayout, currentLayoutName);
+			var activeSet = activeLayouts != null
+				? new HashSet<string>(activeLayouts, StringComparer.OrdinalIgnoreCase)
+				: null;
 			bool targetIsCurrentLayout = currentLayoutName != null &&
 				string.Equals(targetLayout.Name, currentLayoutName, StringComparison.OrdinalIgnoreCase);
 
@@ -538,6 +541,7 @@ namespace Switcher.Services {
 				string convertedToken = ConvertToken(
 					token,
 					candidates,
+					activeSet,
 					targetLayout,
 					currentLayoutName,
 					targetIsCurrentLayout,
@@ -549,7 +553,11 @@ namespace Switcher.Services {
 			return result.ToString();
 		}
 
-		private List<CompiledLayout> BuildCandidates(IEnumerable<string>? activeLayouts, CompiledLayout targetLayout) {
+		private List<CompiledLayout> BuildCandidates(
+			IEnumerable<string>? activeLayouts,
+			CompiledLayout targetLayout,
+			string? currentLayoutName
+		) {
 			var candidates = new List<CompiledLayout>();
 			if (activeLayouts != null) {
 				foreach (var name in activeLayouts) {
@@ -559,6 +567,19 @@ namespace Switcher.Services {
 
 				if (!candidates.Contains(targetLayout))
 					candidates.Add(targetLayout);
+			}
+
+			// Always include the focused window's active layout and any installed Windows layouts
+			// so text typed in an installed layout outside LayoutLoop still converts accurately.
+			if (!string.IsNullOrEmpty(currentLayoutName) &&
+				_compiledLayouts.TryGetValue(currentLayoutName, out var currentLayout) &&
+				!candidates.Contains(currentLayout)) {
+				candidates.Add(currentLayout);
+			}
+
+			foreach (var layout in _compiledLayouts.Values) {
+				if (layout.Hkls.Count > 0 && !candidates.Contains(layout))
+					candidates.Add(layout);
 			}
 
 			if (candidates.Count < 2)
@@ -600,20 +621,29 @@ namespace Switcher.Services {
 		private string ConvertToken(
 			string token,
 			List<CompiledLayout> candidates,
+			HashSet<string>? activeSet,
 			CompiledLayout targetLayout,
 			string? currentLayoutName,
 			bool targetIsCurrentLayout,
 			CompiledLayout? wholeTextSource
 		) {
 			int sampleLen = Math.Min(token.Length, 100);
-			var charCoverage = ComputeCharCoverage(token, sampleLen, candidates);
+			var effectiveCandidates = candidates;
+			var charCoverage = ComputeCharCoverage(token, sampleLen, effectiveCandidates);
+
+			// If any character is unrecognized by the primary candidate set (e.g. Ukrainian 'і' when
+			// Ukrainian isn't in LayoutLoop), expand to all known layouts for this token.
+			if (effectiveCandidates.Count < _compiledLayouts.Count && HasUnrecognizedLetter(token, sampleLen, charCoverage)) {
+				effectiveCandidates = [.. _compiledLayouts.Values];
+				charCoverage = ComputeCharCoverage(token, sampleLen, effectiveCandidates);
+			}
 
 			CompiledLayout? detectedSourceLayout = null;
 			double maxScore = 0;
 			int bestTieRank = -1;
 			double targetScore = 0;
 
-			foreach (var layout in candidates) {
+			foreach (var layout in effectiveCandidates) {
 				double score = ScoreSpan(token, sampleLen, layout, charCoverage);
 				if (layout == targetLayout) {
 					targetScore = score;
@@ -623,7 +653,7 @@ namespace Switcher.Services {
 				if (score <= 0)
 					continue;
 
-				int tieRank = GetTieBreakRank(layout, currentLayoutName, wholeTextSource);
+				int tieRank = GetTieBreakRank(layout, activeSet, currentLayoutName, wholeTextSource);
 				if (score > maxScore + 1e-9 || (Math.Abs(score - maxScore) <= 1e-9 && tieRank > bestTieRank)) {
 					maxScore = score;
 					bestTieRank = tieRank;
@@ -644,9 +674,25 @@ namespace Switcher.Services {
 			return Translate(baseText, targetLayout.BaseToLayout);
 		}
 
-		private int GetTieBreakRank(CompiledLayout layout, string? currentLayoutName, CompiledLayout? wholeTextSource) {
+		private static bool HasUnrecognizedLetter(string token, int length, Dictionary<char, int> coverage) {
+			for (int i = 0; i < length; i++) {
+				char c = token[i];
+				if (char.IsLetter(c) && coverage.TryGetValue(c, out int cov) && cov == 0)
+					return true;
+			}
+			return false;
+		}
+
+		private int GetTieBreakRank(
+			CompiledLayout layout,
+			HashSet<string>? activeSet,
+			string? currentLayoutName,
+			CompiledLayout? wholeTextSource
+		) {
 			int rank = 0;
 			if (currentLayoutName != null && string.Equals(layout.Name, currentLayoutName, StringComparison.OrdinalIgnoreCase))
+				rank += 8;
+			if (activeSet != null && activeSet.Contains(layout.Name))
 				rank += 4;
 			if (layout == wholeTextSource)
 				rank += 2;

@@ -259,9 +259,46 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void UkrainianTextConvertsEvenWhenUkrainianIsNotInLayoutLoop() {
+			var converter = CreateStaticConverter();
+
+			// User's layoutLoop only contains [english, russian, german], without ukrainian
+			string withCurrentUa = converter.ConvertToTarget(
+				"огіе еуіештп іщьу ірше акак",
+				"english",
+				out _,
+				["english", "russian", "german"],
+				currentLayoutName: "ukrainian"
+			);
+			Assert.Equal("just testing some shit frfr", withCurrentUa);
+
+			// Even if user already switched Windows layout to english before converting
+			string withCurrentEn = converter.ConvertToTarget(
+				"огіе еуіештп іщьу ірше акак",
+				"english",
+				out _,
+				["english", "russian", "german"],
+				currentLayoutName: "english"
+			);
+			Assert.Equal("just testing some shit frfr", withCurrentEn);
+		}
+
+		[Fact]
 		public void DynamicSystemLayoutsLoadWithoutThrowing() {
 			var converter = new LayoutConverterService(loadSystemLayouts: true);
 			Assert.True(converter.AvailableLayouts.Count() >= 2);
+
+			if (converter.AvailableLayouts.Contains("ukrainian", StringComparer.OrdinalIgnoreCase) &&
+				converter.AvailableLayouts.Contains("english", StringComparer.OrdinalIgnoreCase)) {
+				string converted = converter.ConvertToTarget(
+					"огіе еуіештп іщьу ірше акак",
+					"english",
+					out _,
+					["english", "russian", "german"],
+					currentLayoutName: "ukrainian"
+				);
+				Assert.Equal("just testing some shit frfr", converted);
+			}
 		}
 	}
 }
