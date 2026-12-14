@@ -4,7 +4,6 @@
         Title="Language Selection" Height="220" Width="220"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ShowActivated="False" Focusable="False"
-        Loaded="Window_Loaded"
         MouseDown="Window_MouseDown">
   <Canvas x:Name="MainCanvas" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
 </Window>
