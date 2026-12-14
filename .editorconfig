@@ -1,7 +1,7 @@
 root = true
 
 [*.cs]
-csharp_prefer_braces = false:error
+csharp_prefer_braces = when_multiline:suggestion
 
-# SYSLIB1054: Используйте \"LibraryImportAttribute\" вместо \"DllImportAttribute\" для генерирования кода маршализации P/Invoke во время компиляции
+# SYSLIB1054: Use LibraryImportAttribute instead of DllImportAttribute
 dotnet_diagnostic.SYSLIB1054.severity = none

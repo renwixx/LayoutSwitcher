@@ -1,6 +1,7 @@
 namespace Switcher.Models {
 	public class LayoutDefinition {
 		public string Name { get; set; } = "";
+		public string DisplayCode { get; set; } = "";
 		public string Parent { get; set; } = "";
 		public bool IsBase { get; set; }
 		public List<int> LangIds { get; set; } = [];
