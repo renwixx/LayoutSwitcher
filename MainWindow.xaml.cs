@@ -46,7 +46,7 @@ namespace Switcher {
 		}
 
 		public void InitializeStartup() {
-			MyNotifyIcon.ForceCreate(enablesEfficiencyMode: false);
+			InitializeTrayIcon();
 
 			_config = ConfigService.Load(out string? configWarning);
 			_layoutConverter = new LayoutConverterService(_config.UseDynamicSystemLayouts);
@@ -99,6 +99,33 @@ namespace Switcher {
 
 			if (_layoutConverter.LoadWarnings.Count > 0)
 				MyNotifyIcon.ShowNotification("Switcher", _layoutConverter.LoadWarnings[0]);
+		}
+
+		private void InitializeTrayIcon() {
+			try {
+				MyNotifyIcon.ForceCreate(enablesEfficiencyMode: false);
+				return;
+			} catch (Exception ex) {
+				LogService.Warn($"Initial tray icon creation failed ({ex.Message}); attempting stale icon recovery");
+			}
+
+			// If a previous instance crashed or was force-killed, Windows Explorer may still hold an
+			// orphaned tray icon with the deterministic path-based GUID. Try removing it, then fall back to a fresh GUID.
+			try {
+				MyNotifyIcon.TrayIcon?.TryRemove();
+				MyNotifyIcon.ForceCreate(enablesEfficiencyMode: false);
+				LogService.Info("Tray icon created after removing stale icon");
+				return;
+			} catch (Exception) {
+			}
+
+			try {
+				MyNotifyIcon.Id = Guid.NewGuid();
+				MyNotifyIcon.ForceCreate(enablesEfficiencyMode: false);
+				LogService.Info("Tray icon created using fallback GUID");
+			} catch (Exception ex) {
+				LogService.Error("Failed to create tray icon after fallback", ex);
+			}
 		}
 
 		private static string GetVersionString() {
