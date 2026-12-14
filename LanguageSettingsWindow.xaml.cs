@@ -21,22 +21,15 @@ namespace Switcher {
 		}
 
 		private void Window_Loaded(object sender, RoutedEventArgs e) {
-
+			// _config is the shared reference from MainWindow; ActiveLayouts is the
+			// working copy — mutations here don't touch _config until Save is confirmed.
 			if (_config.LayoutLoop != null)
-
 				foreach (var layout in _config.LayoutLoop)
-
 					ActiveLayouts.Add(layout);
 
-
-
 			foreach (var layout in _layoutConverter.AvailableLayouts)
-
-				if (!ActiveLayouts.Contains(layout))
-
+				if (!ActiveLayouts.Contains(layout, StringComparer.OrdinalIgnoreCase))
 					AvailableLayouts.Add(layout);
-
-
 		}
 
 		private void Add_Click(object sender, RoutedEventArgs e) {
@@ -80,10 +73,11 @@ namespace Switcher {
 
 		private void Save_Click(object sender, RoutedEventArgs e) {
 			if (ActiveLayouts.Count < 2) {
-				MessageBox.Show(this, "Пожалуйста, добавьте как минимум два языка в цикл.", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
+				MessageBox.Show(this, "Please add at least two languages to the loop.", "Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
 				return;
 			}
 
+			// Apply working copy to the config only on confirmed Save.
 			_config.LayoutLoop = [.. ActiveLayouts];
 			ConfigService.Save(_config);
 

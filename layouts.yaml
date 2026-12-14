@@ -18,5 +18,5 @@ layouts:
   - name: ukrainian
     parent: russian
     langIds: [0x0422] # Ukrainian
-    baseChars:   "ыъэёЫЪЭЁ"
-    targetChars: "іїє'ІЇЄ'"
+    baseChars:   "ыъэёЫЪЭЁ\\|"
+    targetChars: "іїє'ІЇЄ₴ґҐ"

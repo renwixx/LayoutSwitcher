@@ -13,7 +13,12 @@ namespace Switcher.Services {
 	}
 
 	public class LayoutConverterService {
-		private static string DefaultLayoutsPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layouts.yaml");
+		private static string LocalLayoutsPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layouts.yaml");
+		private static string AppDataLayoutsPath => Path.Combine(
+			Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+			"Switcher",
+			"layouts.yaml"
+		);
 
 		private readonly Dictionary<string, CompiledLayout> _compiledLayouts = new(StringComparer.OrdinalIgnoreCase);
 		private CompiledLayout _baseLayout = new();
@@ -29,20 +34,24 @@ namespace Switcher.Services {
 			List<LayoutDefinition> definitions;
 
 			try {
-				if (File.Exists(DefaultLayoutsPath)) {
+				string? path = File.Exists(LocalLayoutsPath)
+					? LocalLayoutsPath
+					: File.Exists(AppDataLayoutsPath) ? AppDataLayoutsPath : null;
+
+				if (path != null) {
 					var deserializer = new DeserializerBuilder()
 						.WithNamingConvention(CamelCaseNamingConvention.Instance)
+						.IgnoreUnmatchedProperties()
 						.Build();
 
-					var content = File.ReadAllText(DefaultLayoutsPath);
+					var content = File.ReadAllText(path);
 					var container = deserializer.Deserialize<LayoutContainer>(content);
-					definitions = container?.Layouts ?? GetFallbackDefinitions();
+					definitions = container?.Layouts is { Count: > 0 } ? container.Layouts : GetFallbackDefinitions();
 				} else {
 					definitions = GetFallbackDefinitions();
 					SaveDefaultLayoutsFile(definitions);
 				}
 			} catch (Exception) {
-
 				definitions = GetFallbackDefinitions();
 			}
 
@@ -108,82 +117,111 @@ namespace Switcher.Services {
 
 			compiled.LayoutToEn.Clear();
 			foreach (var kvp in compiled.EnToLayout)
-
-				compiled.LayoutToEn[kvp.Value] = kvp.Key;
-
+				compiled.LayoutToEn.TryAdd(kvp.Value, kvp.Key);
 
 			return compiled;
 		}
 
 		public string? GetLayoutNameByLangId(ushort langId) {
 			foreach (var layout in _compiledLayouts)
-
 				if (layout.Value.LangIds.Contains(langId))
-
 					return layout.Key;
 
+			ushort primary = (ushort)(langId & 0x03FF);
+			foreach (var layout in _compiledLayouts)
+				foreach (int id in layout.Value.LangIds)
+					if ((id & 0x03FF) == primary)
+						return layout.Key;
 
 			return null;
 		}
 
-		public string ConvertToTarget(string input, string targetLayoutName, out ushort targetLangId) {
+		public string ConvertToTarget(
+			string input,
+			string targetLayoutName,
+			out ushort targetLangId,
+			IEnumerable<string>? activeLayouts = null,
+			string? currentLayoutName = null
+		) {
 			targetLangId = 0;
 
 			if (string.IsNullOrEmpty(input) || _compiledLayouts.Count <= 1 || string.IsNullOrEmpty(targetLayoutName))
-
 				return input;
-
 
 			if (!_compiledLayouts.TryGetValue(targetLayoutName, out var targetLayout))
-
 				return input;
 
-
 			if (targetLayout.LangIds.Count > 0)
-
 				targetLangId = (ushort)targetLayout.LangIds[0];
 
+			var candidates = new List<CompiledLayout>();
+			if (activeLayouts != null) {
+				foreach (var name in activeLayouts)
+					if (_compiledLayouts.TryGetValue(name, out var l) && !candidates.Contains(l))
+						candidates.Add(l);
+
+				if (!candidates.Contains(targetLayout))
+					candidates.Add(targetLayout);
+			}
+
+			if (candidates.Count < 2)
+				candidates = [.. _compiledLayouts.Values];
+
+			// Exclusivity-weighted scoring:
+			// chars shared by many layouts (digits, space) get fractional weight 1/k,
+			// chars unique to one layout get full weight 1.0 — eliminates base-layout bias.
+			int sampleLength = Math.Min(input.Length, 100);
+			var charCoverage = new Dictionary<char, int>(sampleLength);
+			for (int i = 0; i < sampleLength; i++) {
+				char c = input[i];
+				if (!charCoverage.ContainsKey(c)) {
+					int count = 0;
+					foreach (var l in candidates)
+						if (l.LayoutToEn.ContainsKey(c))
+							count++;
+					charCoverage[c] = count;
+				}
+			}
 
 			CompiledLayout? detectedSourceLayout = null;
-			int maxMatchCount = 0;
+			double maxScore = 0;
+			double targetScore = 0;
 
-			int sampleLength = Math.Min(input.Length, 100);
+			foreach (var layout in candidates) {
+				double score = 0;
+				for (int i = 0; i < sampleLength; i++) {
+					char c = input[i];
+					int coverage = charCoverage[c];
+					// coverage == 0 means no layout recognises the char — skip
+					if (coverage > 0 && layout.LayoutToEn.ContainsKey(c))
+						score += 1.0 / coverage;
+				}
 
-			foreach (var layout in _compiledLayouts.Values) {
-				if (layout == targetLayout)
+				if (layout == targetLayout) {
+					targetScore = score;
 					continue;
+				}
 
-				int matchCount = 0;
-				for (int i = 0; i < sampleLength; i++)
+				bool isCurrentWindowLayout = currentLayoutName != null &&
+					string.Equals(layout.Name, currentLayoutName, StringComparison.OrdinalIgnoreCase);
 
-					if (layout.LayoutToEn.ContainsKey(input[i]))
-
-						matchCount++;
-
-
-
-				if (matchCount > maxMatchCount) {
-					maxMatchCount = matchCount;
+				if (score > maxScore + 1e-9 || (score > 0 && Math.Abs(score - maxScore) <= 1e-9 && isCurrentWindowLayout)) {
+					maxScore = score;
 					detectedSourceLayout = layout;
 				}
 			}
 
-			detectedSourceLayout ??= _baseLayout;
-
-			if (detectedSourceLayout == targetLayout)
+			// If no source layout scored, or target layout scored strictly higher than all other candidates — leave unchanged
+			if (detectedSourceLayout == null || maxScore <= 0 || targetScore > maxScore + 1e-9)
 				return input;
 
 			string englishText = input;
 			if (detectedSourceLayout != _baseLayout)
-
 				englishText = Translate(input, detectedSourceLayout.LayoutToEn);
-
 
 			string finalText = englishText;
 			if (targetLayout != _baseLayout)
-
 				finalText = Translate(englishText, targetLayout.EnToLayout);
-
 
 			return finalText;
 		}
@@ -191,22 +229,16 @@ namespace Switcher.Services {
 		private static string Translate(string input, Dictionary<char, char> map) {
 			var sb = new StringBuilder(input.Length);
 			foreach (char c in input)
-
 				if (map.TryGetValue(c, out char converted))
-
 					sb.Append(converted);
-
 				else
-
 					sb.Append(c);
-
 
 			return sb.ToString();
 		}
 
 		private static List<LayoutDefinition> GetFallbackDefinitions() {
-			return
-			[
+			return [
 				new() { Name = "english", IsBase = true, LangIds = [0x0409] },
 				new() {
 					Name = "russian",
@@ -215,21 +247,19 @@ namespace Switcher.Services {
 					BaseChars = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./~QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>?@#$^&",
 					TargetChars = "ёйцукенгшщзхъфывапролджэячсмитьбю.ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,\"№;:?"
 				},
-				new LayoutDefinition
-				{
+				new() {
 					Name = "german",
 					Parent = "english",
 					LangIds = [0x0407],
 					BaseChars = "yYzZ[];'\\/{}:\"|<>?`-=~@#^&*()_+",
 					TargetChars = "zZyYü+öä#-Ü*ÖÄ';:_^ß´°\"§&/()=?`"
 				},
-				new LayoutDefinition
-				{
+				new() {
 					Name = "ukrainian",
 					Parent = "russian",
 					LangIds = [0x0422],
-					BaseChars = "ыъэёЫЪЭЁ",
-					TargetChars = "іїє'ІЇЄ'"
+					BaseChars = "ыъэёЫЪЭЁ\\|",
+					TargetChars = "іїє'ІЇЄ₴ґҐ"
 				}
 			];
 		}
@@ -243,9 +273,14 @@ namespace Switcher.Services {
 
 				var container = new LayoutContainer { Layouts = definitions };
 				var yaml = serializer.Serialize(container);
-				File.WriteAllText(DefaultLayoutsPath, yaml);
+				try {
+					File.WriteAllText(LocalLayoutsPath, yaml);
+				} catch (Exception) {
+					var dir = Path.GetDirectoryName(AppDataLayoutsPath)!;
+					Directory.CreateDirectory(dir);
+					File.WriteAllText(AppDataLayoutsPath, yaml);
+				}
 			} catch (Exception) {
-
 			}
 		}
 	}

@@ -2,8 +2,10 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 
 namespace Switcher {
 	public partial class RadialMenuWindow : Window {
@@ -16,8 +18,12 @@ namespace Switcher {
 		private readonly double _outerRadius = 100;
 		private readonly double _innerRadius = 20;
 		private Point _center;
+		private POINT _screenCenter;
+		private POINT _lastCursor;
+		private DispatcherTimer? _cursorTimer;
 		private readonly List<Path> _slices = [];
-		private System.Windows.Threading.DispatcherTimer? _timer;
+		private int _lastHighlightIndex = -1;
+		private bool _hasLeftCenter = false;
 
 		private static SolidColorBrush CreateBrush(string hex) {
 			var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
@@ -36,29 +42,69 @@ namespace Switcher {
 		private void Window_MouseDown(object sender, MouseButtonEventArgs e) {
 			if (e.LeftButton == MouseButtonState.Pressed && !string.IsNullOrEmpty(SelectedLayoutName))
 				OnLayoutSelected?.Invoke(SelectedLayoutName);
+			else if (e.RightButton == MouseButtonState.Pressed)
+				Close();
+		}
+
+		protected override void OnSourceInitialized(EventArgs e) {
+			base.OnSourceInitialized(e);
+
+			var hwnd = new WindowInteropHelper(this).Handle;
+			int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+			SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+
+			if (HwndSource.FromHwnd(hwnd) is HwndSource source) {
+				if (source.CompositionTarget != null)
+					source.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
+				source.AddHook(WndProc);
+			}
+
+			_center = new Point(Width / 2, Height / 2);
+			PositionAtCursor();
+		}
+
+		private static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) {
+			if (msg == WM_MOUSEACTIVATE) {
+				handled = true;
+				return new IntPtr(MA_NOACTIVATE);
+			}
+
+			return IntPtr.Zero;
 		}
 
 		private void Window_Loaded(object sender, RoutedEventArgs e) {
-			_center = new Point(Width / 2, Height / 2);
-			PositionAtCursor();
 			DrawMenu();
 
-			_timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-			_timer.Tick += (s, args) => CheckMousePosition();
-			_timer.Start();
+			if (_layouts.Count > 0)
+				HighlightSlice(0);
+
+			_cursorTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+			_cursorTimer.Tick += (_, _) => PollCursor();
+			_cursorTimer.Start();
 		}
 
 		protected override void OnClosed(EventArgs e) {
-			_timer?.Stop();
+			_cursorTimer?.Stop();
+			_cursorTimer = null;
 			base.OnClosed(e);
 		}
 
 		private void PositionAtCursor() {
-			if (GetCursorPos(out POINT p)) {
-				var dpi = VisualTreeHelper.GetDpi(this);
-				Left = (p.X / dpi.DpiScaleX) - (Width / 2);
-				Top = (p.Y / dpi.DpiScaleY) - (Height / 2);
-			}
+			if (!GetCursorPos(out POINT p))
+				return;
+
+			_screenCenter = p;
+			_lastCursor = p;
+
+			var dpi = VisualTreeHelper.GetDpi(this);
+			Left = (p.X / dpi.DpiScaleX) - (Width / 2);
+			Top = (p.Y / dpi.DpiScaleY) - (Height / 2);
+
+			// Refine position if the window moved to a monitor with different DPI scaling
+			Point actualScreenCenter = PointToScreen(_center);
+			dpi = VisualTreeHelper.GetDpi(this);
+			Left += (p.X - actualScreenCenter.X) / dpi.DpiScaleX;
+			Top += (p.Y - actualScreenCenter.Y) / dpi.DpiScaleY;
 		}
 
 		private void DrawMenu() {
@@ -140,6 +186,7 @@ namespace Switcher {
 					ctx.LineTo(p4, true, false);
 					ctx.ArcTo(p1, new Size(_innerRadius, _innerRadius), 0, isLargeArc, SweepDirection.Counterclockwise, true, false);
 				}
+				geometry.Freeze();
 				data = geometry;
 			}
 
@@ -154,38 +201,41 @@ namespace Switcher {
 			return path;
 		}
 
-		private void CheckMousePosition() {
+		private void PollCursor() {
 			if (!GetCursorPos(out POINT p))
 				return;
 
-			var source = PresentationSource.FromVisual(this);
-			double dpiX = 1.0, dpiY = 1.0;
-			if (source?.CompositionTarget != null) {
-				dpiX = source.CompositionTarget.TransformToDevice.M11;
-				dpiY = source.CompositionTarget.TransformToDevice.M22;
-			}
+			if (p.X == _lastCursor.X && p.Y == _lastCursor.Y)
+				return;
 
-			double mouseX = p.X / dpiX;
-			double mouseY = p.Y / dpiY;
+			_lastCursor = p;
+			UpdateSelectionByRay(p);
+		}
 
-			double menuCenterX = Left + _center.X;
-			double menuCenterY = Top + _center.Y;
+		private void UpdateSelectionByRay(POINT cursor) {
+			int count = _layouts.Count;
+			if (count == 0)
+				return;
 
-			double dx = mouseX - menuCenterX;
-			double dy = mouseY - menuCenterY;
-			double distance = Math.Sqrt(dx * dx + dy * dy);
+			double dx = cursor.X - _screenCenter.X;
+			double dy = cursor.Y - _screenCenter.Y;
 
-			if (distance < _innerRadius / 2) {
-				ClearSelection();
+			var dpi = VisualTreeHelper.GetDpi(this);
+			double distance = Math.Sqrt(dx * dx + dy * dy) / dpi.DpiScaleX;
+
+			if (distance < _innerRadius) {
+				if (_hasLeftCenter)
+					ClearSelection();
 				return;
 			}
 
-			double angle = Math.Atan2(dy, dx) * 180.0 / Math.PI;
-			angle += 90;
-			if (angle < 0)
-				angle += 360;
+			_hasLeftCenter = true;
 
-			int count = _layouts.Count;
+			// Ray angle from menu center to cursor (0 deg = top, clockwise)
+			double angle = Math.Atan2(dy, dx) * 180.0 / Math.PI + 90.0;
+			if (angle < 0)
+				angle += 360.0;
+
 			double angleStep = 360.0 / count;
 			int index = (int)(angle / angleStep);
 			if (index >= count)
@@ -194,28 +244,55 @@ namespace Switcher {
 			HighlightSlice(index);
 		}
 
-		private void Window_MouseMove(object sender, MouseEventArgs e) {
-
-		}
-
 		private void ClearSelection() {
+			if (_lastHighlightIndex == -1)
+				return;
+
+			_lastHighlightIndex = -1;
 			SelectedLayoutName = null;
 			foreach (var slice in _slices)
 				slice.Fill = BrushSlice;
 		}
 
+		public void NextItem() {
+			int count = _layouts.Count;
+			if (count == 0)
+				return;
+
+			_hasLeftCenter = false;
+
+			int nextIndex = _lastHighlightIndex + 1;
+			if (nextIndex >= count)
+				nextIndex = 0;
+
+			HighlightSlice(nextIndex);
+		}
+
 		private void HighlightSlice(int index) {
+			if (index == _lastHighlightIndex)
+				return;
+
+			_lastHighlightIndex = index;
 			SelectedLayoutName = _layouts[index];
 			for (int i = 0; i < _slices.Count; i++)
-				if (i == index)
-					_slices[i].Fill = BrushHighlight;
-				else
-					_slices[i].Fill = BrushSlice;
+				_slices[i].Fill = i == index ? BrushHighlight : BrushSlice;
 		}
+
+		private const int GWL_EXSTYLE = -20;
+		private const int WS_EX_TOOLWINDOW = 0x00000080;
+		private const int WS_EX_NOACTIVATE = 0x08000000;
+		private const int WM_MOUSEACTIVATE = 0x0021;
+		private const int MA_NOACTIVATE = 3;
 
 		[DllImport("user32.dll")]
 		[return: MarshalAs(UnmanagedType.Bool)]
 		private static extern bool GetCursorPos(out POINT lpPoint);
+
+		[DllImport("user32.dll", SetLastError = true)]
+		private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+		[DllImport("user32.dll", SetLastError = true)]
+		private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 
 		[StructLayout(LayoutKind.Sequential)]
 		private struct POINT {

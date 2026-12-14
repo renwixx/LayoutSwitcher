@@ -1,6 +1,6 @@
-# LayoutSwitcher
+# Switcher
 
-**LayoutSwitcher** is a convenient WPF application for Windows designed to quickly fix text typed in the wrong keyboard layout. 
+**Switcher** is a convenient WPF application for Windows designed to quickly fix text typed in the wrong keyboard layout. 
 
 If you accidentally typed text while forgetting to switch the language (for example, typing `ghbdtn` instead of `привет`), Switcher will help you instantly convert the selected text to the correct layout without having to retype it.
 

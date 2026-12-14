@@ -5,8 +5,6 @@
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ShowActivated="False" Focusable="False"
         Loaded="Window_Loaded"
-        MouseMove="Window_MouseMove"
         MouseDown="Window_MouseDown">
-    <Canvas x:Name="MainCanvas" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-    </Canvas>
+  <Canvas x:Name="MainCanvas" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
 </Window>

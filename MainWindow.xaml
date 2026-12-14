@@ -7,11 +7,10 @@
         xmlns:tb="http://www.hardcodet.net/taskbar"
         mc:Ignorable="d"
         Title="KeySwitcher" 
-        Width="460" Height="333"
+        Width="460" Height="410"
         ResizeMode="NoResize"
         Background="#0F0F12"
         Foreground="#E4E4E7"
-        Loaded="MainWindow_Loaded"
         WindowStartupLocation="CenterScreen">
 
     <!-- Custom Window Styling for Dark/Modern theme -->
@@ -138,51 +137,60 @@
 
         <!-- Hotkey settings block -->
         <StackPanel Grid.Row="1" Margin="0,0,0,16">
-            <TextBlock Text="Hot key combination" 
+            <TextBlock Text="Main hot key combination" 
                        FontSize="13" 
                        FontWeight="Medium" 
                        Foreground="#A1A1AA"
                        Margin="0,0,0,6"/>
             <TextBox x:Name="BindSelectedTextBox" 
-                     Text="Click to set hot key..."
+                     Text="Click to set main hot key..."
                      IsReadOnly="True" 
                      Focusable="False" 
                      Cursor="Hand"
                      Style="{StaticResource ModernTextBoxStyle}"
                      PreviewMouseDown="BindSelectedTextBox_Click"/>
+                     
+            <TextBlock Text="Menu navigation hot key" 
+                       FontSize="13" 
+                       FontWeight="Medium" 
+                       Foreground="#A1A1AA"
+                       Margin="0,12,0,6"/>
+            <TextBox x:Name="BindNavigationTextBox" 
+                     Text="Click to set navigation key..."
+                     ToolTip="Left-click to set, Right-click or Backspace/Delete to clear"
+                     IsReadOnly="True" 
+                     Focusable="False" 
+                     Cursor="Hand"
+                     Style="{StaticResource ModernTextBoxStyle}"
+                     PreviewMouseDown="BindNavigationTextBox_Click"/>
         </StackPanel>
 
         <!-- Options Row -->
-        <Grid Grid.Row="2" Margin="0,0,0,16">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-
+        <StackPanel Grid.Row="2" Margin="0,0,0,16">
             <CheckBox x:Name="IsChangeLanguage"
-                      Grid.Column="0"
                       Content="  Change global input layout to target after switch"
                       Style="{StaticResource ModernCheckBoxStyle}"
                       VerticalAlignment="Center"
                       Margin="6,0,0,0"
                       Click="IsChangeLanguage_Click" />
 
-            <Button
-                    Content="Language Loop..."
+            <Button Content="Language Loop..."
+                    HorizontalAlignment="Left"
                     Padding="12,6"
+                    Margin="6,14,0,0"
                     Background="#27272A"
                     Foreground="#E4E4E7"
                     BorderThickness="1"
                     BorderBrush="#3F3F46"
                     Click="LanguageSettings_Click"
-                    Cursor="Hand" Margin="6,43,174,-43">
+                    Cursor="Hand">
                 <Button.Resources>
                     <Style TargetType="Border">
                         <Setter Property="CornerRadius" Value="4"/>
                     </Style>
                 </Button.Resources>
             </Button>
-        </Grid>
+        </StackPanel>
 
         <!-- Status Panel -->
         <Border Grid.Row="3" 
