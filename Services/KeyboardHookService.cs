@@ -1,93 +1,222 @@
+using Microsoft.Win32;
 using Switcher.Models;
 using System.Runtime.InteropServices;
-using System.Windows;
 using System.Windows.Input;
 
 namespace Switcher.Services {
-	public class KeyboardHookService : IDisposable {
-		public event Action<string>? OnDisplayUpdated;
-		public event Action<string>? OnStatusUpdated;
-		public event Action? OnListeningStopped;
-		public event Action? OnListeningCanceled;
-		public event Action<List<int>>? OnHotkeyCaptured;
-		public event Action<int>? OnSingleKeyCaptured;
-		public event Action? OnSingleKeyCleared;
-		public event Action? OnNavigationHotkeyPressed;
-		public event Action? OnHotkeyHeldDown;
-		public event Action? OnHotkeyReleased;
-		public event Action? OnHotkeyCanceled;
+	public sealed class KeyboardHookService : IDisposable {
+		// Unique marker embedded in dwExtraInfo of Switcher's own SendInput calls so the hook
+		// ignores only Switcher-injected keys while still working with AHK / key remappers.
+		public static readonly IntPtr NativeInputMarker = new(0x53574954);
+
+		public event Action<string>? DisplayUpdated;
+		public event Action<string>? StatusUpdated;
+		public event Action? ListeningStopped;
+		public event Action? ListeningCanceled;
+		public event Action<List<int>>? HotkeyCaptured;
+		public event Action<int>? SingleKeyCaptured;
+		public event Action? SingleKeyCleared;
+		public event Action? NavigationHotkeyPressed;
+		public event Action? HotkeyHeldDown;
+		public event Action? HotkeyReleased;
+		public event Action? HotkeyCanceled;
+		public event Action<int>? HookInstallFailed;
+
+		private readonly Lock _stateLock = new();
+		private readonly LowLevelKeyboardProc _proc;
+		private readonly ManualResetEventSlim _threadReady = new(false);
+		private readonly Thread _hookThread;
+		private readonly Timer _watchdogTimer;
 
 		private IntPtr _hookId = IntPtr.Zero;
-		private readonly LowLevelKeyboardProc _proc;
-		private bool _isCapturing = false;
-		private bool _captureSingle = false;
-		private readonly Lock _captureLock = new();
+		private uint _hookThreadId;
+		private volatile bool _disposed;
+		private volatile bool _isPaused;
+		private volatile bool _isHookInstalled;
+
+		private bool _isCapturing;
+		private bool _captureSingle;
+		private long _captureGeneration;
+		private bool _isHotkeyHeld;
 
 		private readonly List<int> _capturedVkCodes = [];
 		private readonly HashSet<int> _pressedKeys = [];
 		private readonly HashSet<int> _eatenKeys = [];
+		private readonly HashSet<int> _suppressedUntilUp = [];
 		private HashSet<int> _normalizedHotkey = [];
 
 		private AppConfig _config = new();
 		private CancellationTokenSource? _listenCts;
-		private bool _isHotkeyHeld = false;
+
+		public bool IsHookInstalled => _isHookInstalled;
+
+		public bool IsPaused {
+			get => _isPaused;
+			set {
+				bool shouldCancelHeld = false;
+				lock (_stateLock) {
+					_isPaused = value;
+					if (value && _isHotkeyHeld) {
+						_isHotkeyHeld = false;
+						MoveStillHeldEatenKeysToSuppressedLocked();
+						shouldCancelHeld = true;
+					}
+				}
+
+				if (shouldCancelHeld)
+					HotkeyCanceled?.Invoke();
+			}
+		}
 
 		public KeyboardHookService() {
 			_proc = HookCallback;
+			_hookThread = new Thread(HookThreadLoop) {
+				Name = "KeyboardHookThread",
+				IsBackground = true,
+				Priority = ThreadPriority.AboveNormal
+			};
+			_hookThread.Start();
+			_threadReady.Wait(TimeSpan.FromSeconds(3));
+
+			// Periodically refresh the hook while idle to self-heal if Windows ever drops WH_KEYBOARD_LL silently.
+			_watchdogTimer = new Timer(WatchdogTick, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
+		}
+
+		private void HookThreadLoop() {
+			// Force creation of a Win32 message queue before signaling readiness.
+			PeekMessage(out _, IntPtr.Zero, 0, 0, PM_NOREMOVE);
+			_hookThreadId = GetCurrentThreadId();
+
+			InstallHookOnCurrentThread();
+			_threadReady.Set();
+
+			while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0) {
+				if (msg.message == WM_APP_REINSTALL) {
+					ReinstallHookOnCurrentThread();
+					continue;
+				}
+
+				TranslateMessage(ref msg);
+				DispatchMessage(ref msg);
+			}
+
+			UninstallHookOnCurrentThread();
+		}
+
+		private void InstallHookOnCurrentThread() {
 			_hookId = SetHook(_proc);
+			if (_hookId == IntPtr.Zero) {
+				int err = Marshal.GetLastWin32Error();
+				_isHookInstalled = false;
+				LogService.Error($"SetWindowsHookEx(WH_KEYBOARD_LL) failed with Win32 error {err}");
+				HookInstallFailed?.Invoke(err);
+			} else {
+				_isHookInstalled = true;
+				LogService.Info("WH_KEYBOARD_LL installed on dedicated hook thread");
+			}
+		}
+
+		private void UninstallHookOnCurrentThread() {
+			if (_hookId != IntPtr.Zero) {
+				UnhookWindowsHookEx(_hookId);
+				_hookId = IntPtr.Zero;
+			}
+			_isHookInstalled = false;
+		}
+
+		private void ReinstallHookOnCurrentThread() {
+			UninstallHookOnCurrentThread();
+			InstallHookOnCurrentThread();
+			ClearPressedKeys();
+		}
+
+		private void WatchdogTick(object? state) {
+			if (_disposed)
+				return;
+
+			bool idle;
+			lock (_stateLock)
+				idle = !_isHotkeyHeld && !_isCapturing && _pressedKeys.Count == 0;
+
+			if (idle)
+				Reinstall();
 		}
 
 		public void SetConfig(AppConfig config) {
-			_config = config;
-			_normalizedHotkey = _config.HotkeyKeys?.Select(NormalizeKey).ToHashSet() ?? [];
+			lock (_stateLock) {
+				_config = config;
+				_normalizedHotkey = _config.HotkeyKeys?.Select(NormalizeKey).ToHashSet() ?? [];
+			}
 		}
 
 		public string? GetCurrentBindingText() {
-			if (_config.HotkeyKeys == null || _config.HotkeyKeys.Count == 0)
-				return null;
+			lock (_stateLock) {
+				if (_config.HotkeyKeys == null || _config.HotkeyKeys.Count == 0)
+					return null;
 
-			var keyNames = _config.HotkeyKeys
-				.Select(vk => KeyInterop.KeyFromVirtualKey(vk).ToString());
+				return FormatHotkey(_config.HotkeyKeys);
+			}
+		}
 
-			return string.Join(" + ", keyNames);
+		public bool OverlapsMainHotkey(int vk) {
+			lock (_stateLock)
+				return _normalizedHotkey.Contains(NormalizeKey(vk));
+		}
+
+		public static bool HotkeyContainsKey(IEnumerable<int>? hotkey, int? key) {
+			if (hotkey == null || !key.HasValue)
+				return false;
+
+			int target = NormalizeKey(key.Value);
+			foreach (int k in hotkey) {
+				if (NormalizeKey(k) == target)
+					return true;
+			}
+			return false;
 		}
 
 		public void StartCapturing(bool singleKey = false) {
-			lock (_captureLock) {
-				StopCapturingLocked(notify: false);
+			lock (_stateLock) {
+				StopCapturingLocked(notify: false, out _);
 
 				_isCapturing = true;
 				_captureSingle = singleKey;
+				_captureGeneration++;
 				_capturedVkCodes.Clear();
 				_pressedKeys.Clear();
 				_eatenKeys.Clear();
+				_suppressedUntilUp.Clear();
 				_isHotkeyHeld = false;
 
-				ResetCaptureTimeoutLocked();
+				ResetCaptureTimeoutLocked(_captureGeneration);
 			}
 		}
 
 		public void StopCapturing() {
-			lock (_captureLock)
-				StopCapturingLocked(notify: true);
+			bool notify;
+			lock (_stateLock)
+				StopCapturingLocked(notify: true, out notify);
+
+			if (notify) {
+				StatusUpdated?.Invoke("Idling...");
+				ListeningStopped?.Invoke();
+			}
 		}
 
-		private void StopCapturingLocked(bool notify = true) {
+		private void StopCapturingLocked(bool notify, out bool shouldNotify) {
+			shouldNotify = false;
 			if (!_isCapturing)
 				return;
 
 			_isCapturing = false;
+			_captureGeneration++;
 			_listenCts?.Cancel();
 			_listenCts?.Dispose();
 			_listenCts = null;
-
-			if (notify) {
-				OnStatusUpdated?.Invoke("Idling...");
-				OnListeningStopped?.Invoke();
-			}
+			shouldNotify = notify;
 		}
 
-		private void ResetCaptureTimeoutLocked() {
+		private void ResetCaptureTimeoutLocked(long generation) {
 			_listenCts?.Cancel();
 			_listenCts?.Dispose();
 			_listenCts = new CancellationTokenSource();
@@ -97,35 +226,60 @@ namespace Switcher.Services {
 				try {
 					for (int i = 5; i > 0; i--) {
 						token.ThrowIfCancellationRequested();
-						OnStatusUpdated?.Invoke($"Listening... ({i})");
+
+						bool stillValid;
+						lock (_stateLock)
+							stillValid = _isCapturing && _captureGeneration == generation && !token.IsCancellationRequested;
+
+						if (!stillValid)
+							return;
+
+						StatusUpdated?.Invoke($"Listening... ({i})");
 						await Task.Delay(TimeSpan.FromSeconds(1), token);
 					}
 
-					// Dispatcher.InvokeAsync guarantees UI-thread execution — sequentially
-					// with the hook callback. No cross-thread contention, no lock needed.
-					await Application.Current.Dispatcher.InvokeAsync(() => {
-						lock (_captureLock) {
-							if (_isCapturing && !token.IsCancellationRequested) {
-								if (_captureSingle) {
-									if (_capturedVkCodes.Count > 0)
-										OnSingleKeyCaptured?.Invoke(_capturedVkCodes[0]);
-									else
-										OnListeningCanceled?.Invoke();
-								} else {
-									if (IsValidCapturedHotkey())
-										OnHotkeyCaptured?.Invoke([.. _capturedVkCodes]);
-									else
-										OnListeningCanceled?.Invoke();
-								}
-								StopCapturingLocked(notify: true);
+					int? capturedSingle = null;
+					List<int>? capturedCombo = null;
+					bool canceled = false;
+					bool shouldNotify = false;
+
+					lock (_stateLock) {
+						if (_isCapturing && _captureGeneration == generation && !token.IsCancellationRequested) {
+							if (_captureSingle) {
+								if (_capturedVkCodes.Count > 0)
+									capturedSingle = _capturedVkCodes[0];
+								else
+									canceled = true;
+							} else {
+								if (IsValidCapturedHotkeyLocked())
+									capturedCombo = [.. _capturedVkCodes];
+								else
+									canceled = true;
 							}
+
+							StopCapturingLocked(notify: true, out shouldNotify);
 						}
-					});
-				} catch (OperationCanceledException) { }
+					}
+
+					if (capturedSingle.HasValue)
+						SingleKeyCaptured?.Invoke(capturedSingle.Value);
+					else if (capturedCombo != null)
+						HotkeyCaptured?.Invoke(capturedCombo);
+					else if (canceled)
+						ListeningCanceled?.Invoke();
+
+					if (shouldNotify) {
+						StatusUpdated?.Invoke("Idling...");
+						ListeningStopped?.Invoke();
+					}
+				} catch (OperationCanceledException) {
+				} catch (Exception ex) {
+					LogService.Error("Capture timeout task error", ex);
+				}
 			}, token);
 		}
 
-		private bool IsValidCapturedHotkey() {
+		private bool IsValidCapturedHotkeyLocked() {
 			return _capturedVkCodes.Count >= 2 ||
 				(_capturedVkCodes.Count == 1 && IsAllowedSingleHotkey(_capturedVkCodes[0]));
 		}
@@ -138,144 +292,193 @@ namespace Switcher.Services {
 			return vk is 0x10 or 0x11 or 0x12 or 0x5B or 0x5C or (>= 0xA0 and <= 0xA5);
 		}
 
-		private void PruneReleasedKeys(int currentVk) {
+		private void PruneReleasedKeysLocked(int currentVk) {
 			if (_isHotkeyHeld || _isCapturing)
 				return;
 
-			_pressedKeys.RemoveWhere(vk => vk != currentVk && !_eatenKeys.Contains(vk) && (GetAsyncKeyState(vk) & 0x8000) == 0);
+			_pressedKeys.RemoveWhere(vk => vk != currentVk && (GetAsyncKeyState(vk) & 0x8000) == 0);
+			_eatenKeys.RemoveWhere(vk => vk != currentVk && (GetAsyncKeyState(vk) & 0x8000) == 0);
+			_suppressedUntilUp.RemoveWhere(vk => vk != currentVk && (GetAsyncKeyState(vk) & 0x8000) == 0);
+		}
+
+		private void MoveStillHeldEatenKeysToSuppressedLocked() {
+			foreach (int vk in _eatenKeys) {
+				if (!IsModifierKey(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0)
+					_suppressedUntilUp.Add(vk);
+			}
+			_eatenKeys.Clear();
 		}
 
 		private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
-			if (nCode >= 0) {
-				var hookStruct = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
-				int vkCode = (int)hookStruct.vkCode;
+			if (nCode < 0)
+				return CallNextHookEx(_hookId, nCode, wParam, lParam);
 
-				if ((hookStruct.flags & 0x10) != 0)
-					return CallNextHookEx(_hookId, nCode, wParam, lParam);
+			var hookStruct = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
 
-				bool isKeyDown = wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN;
-				bool isKeyUp = wParam == (IntPtr)WM_KEYUP || wParam == (IntPtr)WM_SYSKEYUP;
+			if (hookStruct.dwExtraInfo == NativeInputMarker)
+				return CallNextHookEx(_hookId, nCode, wParam, lParam);
 
-				if (isKeyUp && _eatenKeys.Remove(vkCode)) {
+			int vkCode = (int)hookStruct.vkCode;
+			bool isKeyDown = wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN;
+			bool isKeyUp = wParam == (IntPtr)WM_KEYUP || wParam == (IntPtr)WM_SYSKEYUP;
+
+			bool eatKey = false;
+			bool sendMenuMask = false;
+			string? displayUpdate = null;
+			bool notifyStop = false;
+			bool fireCanceled = false;
+			bool fireSingleCleared = false;
+			int? fireSingleCaptured = null;
+			List<int>? fireHotkeyCaptured = null;
+			bool fireNav = false;
+			bool fireHeld = false;
+			bool fireReleased = false;
+			bool fireHotkeyCanceled = false;
+
+			lock (_stateLock) {
+				if (isKeyDown && _suppressedUntilUp.Contains(vkCode)) {
+					eatKey = true;
+				} else if (isKeyUp && _suppressedUntilUp.Remove(vkCode)) {
+					_pressedKeys.Remove(vkCode);
+					eatKey = true;
+				} else if (isKeyUp && _eatenKeys.Remove(vkCode)) {
 					_pressedKeys.Remove(vkCode);
 
-					lock (_captureLock) {
-						if (_isCapturing && !_captureSingle && _pressedKeys.Count == 0)
-							if (IsValidCapturedHotkey()) {
-								OnHotkeyCaptured?.Invoke([.. _capturedVkCodes]);
-								StopCapturingLocked(notify: true);
-							} else
-								_capturedVkCodes.Clear();
+					if (_isCapturing && !_captureSingle && _pressedKeys.Count == 0) {
+						if (IsValidCapturedHotkeyLocked()) {
+							fireHotkeyCaptured = [.. _capturedVkCodes];
+							StopCapturingLocked(notify: true, out notifyStop);
+						} else {
+							_capturedVkCodes.Clear();
+						}
 					}
 
-					if (_isHotkeyHeld && !IsHotkeyStillHeld()) {
+					if (_isHotkeyHeld && !IsHotkeyStillHeldLocked()) {
 						_isHotkeyHeld = false;
-						OnHotkeyReleased?.Invoke();
+						MoveStillHeldEatenKeysToSuppressedLocked();
+						fireReleased = true;
 					}
 
-					if (!IsModifierKey(vkCode))
-						return (IntPtr)1;
-
-					return CallNextHookEx(_hookId, nCode, wParam, lParam);
-				}
-
-				if (isKeyDown) {
-					PruneReleasedKeys(vkCode);
+					eatKey = !IsModifierKey(vkCode);
+				} else if (isKeyDown) {
+					PruneReleasedKeysLocked(vkCode);
 					_pressedKeys.Add(vkCode);
 
-					// All capture state lives on the UI thread; the timer now dispatches
-					// via Dispatcher.InvokeAsync, so there is no background-thread contention.
-					lock (_captureLock) {
-						if (_isCapturing) {
-							_eatenKeys.Add(vkCode);
+					if (_isCapturing) {
+						_eatenKeys.Add(vkCode);
+						eatKey = true;
 
-							if (vkCode == 0x1B) {
-								OnListeningCanceled?.Invoke();
-								StopCapturingLocked(notify: true);
-								return (IntPtr)1;
-							}
-
-							if (_captureSingle && vkCode is 0x08 or 0x2E) {
-								OnSingleKeyCleared?.Invoke();
-								StopCapturingLocked(notify: true);
-								return (IntPtr)1;
-							}
-
+						if (vkCode == 0x1B) {
+							fireCanceled = true;
+							StopCapturingLocked(notify: true, out notifyStop);
+						} else if (_captureSingle && vkCode is 0x08 or 0x2E) {
+							fireSingleCleared = true;
+							StopCapturingLocked(notify: true, out notifyStop);
+						} else {
 							if (!_capturedVkCodes.Contains(vkCode) && _capturedVkCodes.Count < 5) {
 								_capturedVkCodes.Add(vkCode);
-								InvokeUpdateDisplay();
+								displayUpdate = FormatHotkey(_capturedVkCodes);
 
 								if (_captureSingle) {
-									OnSingleKeyCaptured?.Invoke(vkCode);
-									StopCapturingLocked(notify: true);
-									return (IntPtr)1;
-								}
-
-								if (_capturedVkCodes.Count >= 5) {
-									OnHotkeyCaptured?.Invoke([.. _capturedVkCodes]);
-									StopCapturingLocked(notify: true);
-									return (IntPtr)1;
+									fireSingleCaptured = vkCode;
+									StopCapturingLocked(notify: true, out notifyStop);
+								} else if (_capturedVkCodes.Count >= 5) {
+									fireHotkeyCaptured = [.. _capturedVkCodes];
+									StopCapturingLocked(notify: true, out notifyStop);
 								}
 							}
 
-							ResetCaptureTimeoutLocked();
-							return (IntPtr)1;
+							if (_isCapturing)
+								ResetCaptureTimeoutLocked(_captureGeneration);
 						}
-					}
+					} else if (!_isPaused) {
+						if (_isHotkeyHeld) {
+							if (_config.NavigationKey.HasValue && NormalizeKey(vkCode) == NormalizeKey(_config.NavigationKey.Value)) {
+								_eatenKeys.Add(vkCode);
+								fireNav = true;
+								eatKey = true;
+							} else if (_normalizedHotkey.Contains(NormalizeKey(vkCode))) {
+								if (!IsModifierKey(vkCode)) {
+									_eatenKeys.Add(vkCode);
+									eatKey = true;
+								}
+							} else {
+								_isHotkeyHeld = false;
+								MoveStillHeldEatenKeysToSuppressedLocked();
+								fireHotkeyCanceled = true;
+								if (vkCode == 0x1B) {
+									_eatenKeys.Add(vkCode);
+									eatKey = true;
+								}
+							}
+						} else if (_normalizedHotkey.Count > 0 && IsHotkeyExactMatchLocked()) {
+							_isHotkeyHeld = true;
+							fireHeld = true;
+							sendMenuMask = _normalizedHotkey.Contains(0x12) ||
+								_normalizedHotkey.Contains(0x5B) ||
+								_normalizedHotkey.Contains(0x5C);
 
-					if (_isHotkeyHeld) {
-						if (_config.NavigationKey.HasValue && NormalizeKey(vkCode) == NormalizeKey(_config.NavigationKey.Value)) {
-							_eatenKeys.Add(vkCode);
-							OnNavigationHotkeyPressed?.Invoke();
-							return (IntPtr)1;
-						}
-
-						if (_normalizedHotkey.Contains(NormalizeKey(vkCode))) {
 							if (!IsModifierKey(vkCode)) {
 								_eatenKeys.Add(vkCode);
-								return (IntPtr)1;
+								eatKey = true;
 							}
-							return CallNextHookEx(_hookId, nCode, wParam, lParam);
-						}
-
-						_isHotkeyHeld = false;
-						OnHotkeyCanceled?.Invoke();
-						if (vkCode == 0x1B) {
-							_eatenKeys.Add(vkCode);
-							return (IntPtr)1;
-						}
-					} else if (_normalizedHotkey.Count > 0 && IsHotkeyExactMatch()) {
-						_isHotkeyHeld = true;
-						OnHotkeyHeldDown?.Invoke();
-						if (!IsModifierKey(vkCode)) {
-							_eatenKeys.Add(vkCode);
-							return (IntPtr)1;
 						}
 					}
 				} else if (isKeyUp) {
 					_pressedKeys.Remove(vkCode);
 
-					if (_isHotkeyHeld && !IsHotkeyStillHeld()) {
+					if (_isHotkeyHeld && !IsHotkeyStillHeldLocked()) {
 						_isHotkeyHeld = false;
-						OnHotkeyReleased?.Invoke();
+						MoveStillHeldEatenKeysToSuppressedLocked();
+						fireReleased = true;
 					}
 				}
 			}
 
-			return CallNextHookEx(_hookId, nCode, wParam, lParam);
+			// Fire all side effects outside _stateLock to prevent lock inversion / re-entrancy.
+			if (sendMenuMask)
+				SendMenuMaskKey();
+
+			if (displayUpdate != null)
+				DisplayUpdated?.Invoke(displayUpdate);
+
+			if (fireCanceled)
+				ListeningCanceled?.Invoke();
+			if (fireSingleCleared)
+				SingleKeyCleared?.Invoke();
+			if (fireSingleCaptured.HasValue)
+				SingleKeyCaptured?.Invoke(fireSingleCaptured.Value);
+			if (fireHotkeyCaptured != null)
+				HotkeyCaptured?.Invoke(fireHotkeyCaptured);
+			if (notifyStop) {
+				StatusUpdated?.Invoke("Idling...");
+				ListeningStopped?.Invoke();
+			}
+
+			if (fireNav)
+				NavigationHotkeyPressed?.Invoke();
+			if (fireHeld)
+				HotkeyHeldDown?.Invoke();
+			if (fireReleased)
+				HotkeyReleased?.Invoke();
+			if (fireHotkeyCanceled)
+				HotkeyCanceled?.Invoke();
+
+			return eatKey ? (IntPtr)1 : CallNextHookEx(_hookId, nCode, wParam, lParam);
 		}
 
-		private bool IsHotkeyStillHeld() {
+		private bool IsHotkeyStillHeldLocked() {
 			if (_normalizedHotkey.Count == 0)
 				return false;
 
 			foreach (var key in _normalizedHotkey) {
 				bool isFound = false;
-				foreach (var pk in _pressedKeys)
+				foreach (var pk in _pressedKeys) {
 					if (NormalizeKey(pk) == key) {
 						isFound = true;
 						break;
 					}
+				}
 
 				if (!isFound)
 					return false;
@@ -284,13 +487,14 @@ namespace Switcher.Services {
 			return true;
 		}
 
-		private bool IsHotkeyExactMatch() {
-			if (!IsHotkeyStillHeld())
+		private bool IsHotkeyExactMatchLocked() {
+			if (!IsHotkeyStillHeldLocked())
 				return false;
 
-			foreach (var pk in _pressedKeys)
+			foreach (var pk in _pressedKeys) {
 				if (!_normalizedHotkey.Contains(NormalizeKey(pk)))
 					return false;
+			}
 
 			return true;
 		}
@@ -304,62 +508,173 @@ namespace Switcher.Services {
 			};
 		}
 
-		private void InvokeUpdateDisplay() {
-			var keyNames = _capturedVkCodes
-				.Select(vk => KeyInterop.KeyFromVirtualKey(vk).ToString());
-			var combined = string.Join(" + ", keyNames);
-			OnDisplayUpdated?.Invoke(combined);
+		public static string FormatHotkey(IEnumerable<int> keys) {
+			return string.Join(" + ", keys.Select(FormatVirtualKey));
+		}
+
+		public static string FormatVirtualKey(int vk) {
+			return vk switch {
+				0x08 => "Backspace",
+				0x09 => "Tab",
+				0x0D => "Enter",
+				0x10 => "Shift",
+				0x11 => "Ctrl",
+				0x12 => "Alt",
+				0x13 => "Pause",
+				0x14 => "CapsLock",
+				0x1B => "Esc",
+				0x20 => "Space",
+				0x21 => "PageUp",
+				0x22 => "PageDown",
+				0x23 => "End",
+				0x24 => "Home",
+				0x25 => "Left",
+				0x26 => "Up",
+				0x27 => "Right",
+				0x28 => "Down",
+				0x2C => "PrintScreen",
+				0x2D => "Insert",
+				0x2E => "Delete",
+				>= 0x30 and <= 0x39 => ((char)vk).ToString(),
+				>= 0x41 and <= 0x5A => ((char)vk).ToString(),
+				0x5B => "LWin",
+				0x5C => "RWin",
+				0x5D => "Apps",
+				>= 0x60 and <= 0x69 => $"Num{vk - 0x60}",
+				0x6A => "Num*",
+				0x6B => "Num+",
+				0x6D => "Num-",
+				0x6E => "Num.",
+				0x6F => "Num/",
+				>= 0x70 and <= 0x87 => $"F{vk - 0x6F}",
+				0x90 => "NumLock",
+				0x91 => "ScrollLock",
+				0xA0 => "LShift",
+				0xA1 => "RShift",
+				0xA2 => "LCtrl",
+				0xA3 => "RCtrl",
+				0xA4 => "LAlt",
+				0xA5 => "RAlt",
+				0xBA => ";",
+				0xBB => "=",
+				0xBC => ",",
+				0xBD => "-",
+				0xBE => ".",
+				0xBF => "/",
+				0xC0 => "`",
+				0xDB => "[",
+				0xDC => "\\",
+				0xDD => "]",
+				0xDE => "'",
+				_ => KeyInterop.KeyFromVirtualKey(vk).ToString()
+			};
+		}
+
+		public static bool IsWindowsLayoutHotkey(List<int> keys) {
+			if (keys == null || keys.Count == 0)
+				return false;
+
+			var normalized = keys.Select(NormalizeKey).ToHashSet();
+
+			try {
+				using var key = Registry.CurrentUser.OpenSubKey(@"Keyboard Layout\Toggle");
+				if (key != null) {
+					string? hotkeyStr = key.GetValue("Hotkey") as string;
+					string? langHotkeyStr = key.GetValue("Language Hotkey") as string;
+
+					bool isAltShift = hotkeyStr == "1" || langHotkeyStr == "1";
+					bool isCtrlShift = hotkeyStr == "2" || langHotkeyStr == "2";
+					bool isTilde = hotkeyStr == "4" || langHotkeyStr == "4";
+
+					if (isAltShift && normalized.SetEquals([0x12, 0x10]))
+						return true;
+					if (isCtrlShift && normalized.SetEquals([0x11, 0x10]))
+						return true;
+					if (isTilde && normalized.SetEquals([0xC0]))
+						return true;
+				}
+			} catch (Exception ex) {
+				LogService.Warn($"Failed to read Windows layout toggle registry key: {ex.Message}");
+			}
+
+			if (normalized.SetEquals([0x5B, 0x20]) || normalized.SetEquals([0x5C, 0x20]))
+				return true;
+
+			return false;
 		}
 
 		public void ClearPressedKeys() {
-			_pressedKeys.Clear();
-			_eatenKeys.Clear();
-			_isHotkeyHeld = false;
+			lock (_stateLock) {
+				MoveStillHeldEatenKeysToSuppressedLocked();
+				_pressedKeys.Clear();
+				_isHotkeyHeld = false;
+			}
 		}
 
-		// WH_KEYBOARD_LL invalidates on sleep/resume — reinstall the hook after wake
 		public void Reinstall() {
-			if (_hookId != IntPtr.Zero) {
-				UnhookWindowsHookEx(_hookId);
-				_hookId = IntPtr.Zero;
-			}
-			_hookId = SetHook(_proc);
-			ClearPressedKeys();
-		}
+			if (_disposed || _hookThreadId == 0)
+				return;
 
-		protected virtual void Dispose(bool disposing) {
-			if (disposing)
-				StopCapturing();
-
-			if (_hookId != IntPtr.Zero) {
-				UnhookWindowsHookEx(_hookId);
-				_hookId = IntPtr.Zero;
-			}
+			PostThreadMessage(_hookThreadId, WM_APP_REINSTALL, IntPtr.Zero, IntPtr.Zero);
 		}
 
 		public void Dispose() {
-			Dispose(true);
-			GC.SuppressFinalize(this);
+			if (_disposed)
+				return;
+
+			_disposed = true;
+			_watchdogTimer.Dispose();
+			StopCapturing();
+
+			if (_hookThreadId != 0) {
+				PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+				_hookThread.Join(TimeSpan.FromMilliseconds(500));
+			}
+
+			_threadReady.Dispose();
 		}
 
-		~KeyboardHookService() {
-			Dispose(false);
+		// Injects an unassigned virtual key (0xE8) while Win/Alt is held so Windows does not
+		// interpret the modifier release as a solo Win (Start Menu) or Alt (Menu Bar) press.
+		private static void SendMenuMaskKey() {
+			SendInput((uint)MenuMaskInputs.Length, MenuMaskInputs, Marshal.SizeOf<INPUT>());
 		}
 
-		[StructLayout(LayoutKind.Sequential)]
-		public struct KBDLLHOOKSTRUCT {
-			public uint vkCode;
-			public uint scanCode;
-			public uint flags;
-			public uint time;
-			public IntPtr dwExtraInfo;
-		}
+		private const ushort VK_MENU_MASK = 0xE8;
+		private const uint KEYEVENTF_KEYUP = 0x0002;
+		private const uint INPUT_KEYBOARD = 1;
+
+		private static readonly INPUT[] MenuMaskInputs = [
+			new INPUT {
+				type = INPUT_KEYBOARD,
+				u = new InputUnion {
+					ki = new KEYBDINPUT {
+						wVk = VK_MENU_MASK,
+						dwFlags = 0,
+						dwExtraInfo = NativeInputMarker
+					}
+				}
+			},
+			new INPUT {
+				type = INPUT_KEYBOARD,
+				u = new InputUnion {
+					ki = new KEYBDINPUT {
+						wVk = VK_MENU_MASK,
+						dwFlags = KEYEVENTF_KEYUP,
+						dwExtraInfo = NativeInputMarker
+					}
+				}
+			}
+		];
 
 		private const int WH_KEYBOARD_LL = 13;
 		private const int WM_KEYDOWN = 0x0100;
 		private const int WM_KEYUP = 0x0101;
 		private const int WM_SYSKEYDOWN = 0x0104;
 		private const int WM_SYSKEYUP = 0x0105;
+		private const uint WM_QUIT = 0x0012;
+		private const uint WM_APP_REINSTALL = 0x8001;
+		private const uint PM_NOREMOVE = 0x0000;
 
 		private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -367,6 +682,68 @@ namespace Switcher.Services {
 			using var curProcess = System.Diagnostics.Process.GetCurrentProcess();
 			using var curModule = curProcess.MainModule!;
 			return SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct KBDLLHOOKSTRUCT {
+			public uint vkCode;
+			public uint scanCode;
+			public uint flags;
+			public uint time;
+			public IntPtr dwExtraInfo;
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct MSG {
+			public IntPtr hwnd;
+			public uint message;
+			public IntPtr wParam;
+			public IntPtr lParam;
+			public uint time;
+			public int ptX;
+			public int ptY;
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct INPUT {
+			public uint type;
+			public InputUnion u;
+		}
+
+		[StructLayout(LayoutKind.Explicit)]
+		private struct InputUnion {
+			[FieldOffset(0)]
+			public KEYBDINPUT ki;
+			[FieldOffset(0)]
+			public MOUSEINPUT mi;
+			[FieldOffset(0)]
+			public HARDWAREINPUT hi;
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct MOUSEINPUT {
+			public int dx;
+			public int dy;
+			public uint mouseData;
+			public uint dwFlags;
+			public uint time;
+			public IntPtr dwExtraInfo;
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct HARDWAREINPUT {
+			public uint uMsg;
+			public ushort wParamL;
+			public ushort wParamH;
+		}
+
+		[StructLayout(LayoutKind.Sequential)]
+		private struct KEYBDINPUT {
+			public ushort wVk;
+			public ushort wScan;
+			public uint dwFlags;
+			public uint time;
+			public IntPtr dwExtraInfo;
 		}
 
 		[DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
@@ -382,7 +759,31 @@ namespace Switcher.Services {
 		[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 		private static extern IntPtr GetModuleHandle(string lpModuleName);
 
+		[DllImport("kernel32.dll")]
+		private static extern uint GetCurrentThreadId();
+
 		[DllImport("user32.dll")]
 		private static extern short GetAsyncKeyState(int vKey);
+
+		[DllImport("user32.dll")]
+		private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+		[DllImport("user32.dll")]
+		private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+		[DllImport("user32.dll")]
+		[return: MarshalAs(UnmanagedType.Bool)]
+		private static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+		[DllImport("user32.dll")]
+		[return: MarshalAs(UnmanagedType.Bool)]
+		private static extern bool TranslateMessage(ref MSG lpMsg);
+
+		[DllImport("user32.dll")]
+		private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+		[DllImport("user32.dll", SetLastError = true)]
+		[return: MarshalAs(UnmanagedType.Bool)]
+		private static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
 	}
 }

@@ -37,17 +37,17 @@ namespace Switcher {
 			_textSwitchService = new TextSwitchService(_layoutConverter);
 			_keyboardHook = new KeyboardHookService();
 
-			_keyboardHook.OnDisplayUpdated += UpdateBindingText;
-			_keyboardHook.OnStatusUpdated += UpdateStatusText;
-			_keyboardHook.OnListeningCanceled += RestoreOriginalText;
-			_keyboardHook.OnListeningStopped += ResetUI;
-			_keyboardHook.OnHotkeyCaptured += HandleHotkeyCaptured;
-			_keyboardHook.OnSingleKeyCaptured += HandleSingleKeyCaptured;
-			_keyboardHook.OnSingleKeyCleared += HandleSingleKeyCleared;
-			_keyboardHook.OnNavigationHotkeyPressed += HandleNavigationHotkeyPressed;
-			_keyboardHook.OnHotkeyHeldDown += HandleHotkeyHeldDown;
-			_keyboardHook.OnHotkeyReleased += HandleHotkeyReleased;
-			_keyboardHook.OnHotkeyCanceled += HandleHotkeyCanceled;
+			_keyboardHook.DisplayUpdated += UpdateBindingText;
+			_keyboardHook.StatusUpdated += UpdateStatusText;
+			_keyboardHook.ListeningCanceled += RestoreOriginalText;
+			_keyboardHook.ListeningStopped += ResetUI;
+			_keyboardHook.HotkeyCaptured += HandleHotkeyCaptured;
+			_keyboardHook.SingleKeyCaptured += HandleSingleKeyCaptured;
+			_keyboardHook.SingleKeyCleared += HandleSingleKeyCleared;
+			_keyboardHook.NavigationHotkeyPressed += HandleNavigationHotkeyPressed;
+			_keyboardHook.HotkeyHeldDown += HandleHotkeyHeldDown;
+			_keyboardHook.HotkeyReleased += HandleHotkeyReleased;
+			_keyboardHook.HotkeyCanceled += HandleHotkeyCanceled;
 
 			Closing += Window_Closing;
 			StateChanged += MainWindow_StateChanged;
