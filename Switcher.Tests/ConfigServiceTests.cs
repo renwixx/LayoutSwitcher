@@ -26,10 +26,11 @@ namespace Switcher.Tests {
 			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 			Assert.Equal(200, actualConfig.PasteRestoreDelayMs);
 			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
+			Assert.Equal(AppConfig.DefaultExcludedProcesses, actualConfig.ExcludedProcesses);
 		}
 
 		[Fact]
-		public void Load_EmptyYamlFile_ReturnsDefaultConfigWithoutWarning() {
+		public void Load_EmptyYamlFile_ReturnsAllDefaultFieldsWithoutWarning() {
 			// Given
 			using var temp = new TempDirectoryScope();
 			string emptyPath = temp.WriteFile("config.yaml", "");
@@ -39,9 +40,31 @@ namespace Switcher.Tests {
 
 			// Then
 			Assert.Null(actualWarning);
-			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
+			Assert.Null(actualConfig.HotkeyKeys);
+			Assert.Null(actualConfig.NavigationKey);
+			Assert.True(actualConfig.ChangeLanguageToTarget);
+			Assert.False(actualConfig.StartWithWindows);
+			Assert.False(actualConfig.OpenMenuAtCaret);
+			Assert.True(actualConfig.UseDynamicSystemLayouts);
 			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 			Assert.Equal(200, actualConfig.PasteRestoreDelayMs);
+			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
+			Assert.Equal(AppConfig.DefaultExcludedProcesses, actualConfig.ExcludedProcesses);
+		}
+
+		[Fact]
+		public void Load_CommentsAndWhitespaceOnlyYaml_ReturnsDefaultsWithoutWarning() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string commentPath = temp.WriteFile("config.yaml", "# Switcher config\n   \n# end\n");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, commentPath);
+
+			// Then
+			Assert.Null(actualWarning);
+			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
+			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 		}
 
 		[Fact]
@@ -61,7 +84,8 @@ namespace Switcher.Tests {
 				LayoutLoop = ["english", "ukrainian"],
 				ExcludedProcesses = ["cmd", "wt"]
 			};
-			ConfigService.Save(configToSave, configPath);
+			bool actualSaved = ConfigService.Save(configToSave, configPath);
+			Assert.True(actualSaved);
 
 			// When
 			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, configPath);
@@ -98,10 +122,11 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void Load_CorruptYamlFile_BacksUpFileAndReturnsWarning() {
+		public void Load_CorruptYamlSyntax_BacksUpExactContentAndReturnsWarning() {
 			// Given
 			using var temp = new TempDirectoryScope();
-			string configPath = temp.WriteFile("config.yaml", "hotkeyKeys: [[[ broken");
+			const string corruptYaml = "hotkeyKeys: [[[ broken";
+			string configPath = temp.WriteFile("config.yaml", corruptYaml);
 
 			// When
 			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, configPath);
@@ -111,7 +136,27 @@ namespace Switcher.Tests {
 			Assert.False(File.Exists(configPath));
 			string[] actualBackups = Directory.GetFiles(temp.RootPath, "config.yaml.corrupt.*.bak");
 			Assert.Single(actualBackups);
+			Assert.Equal(corruptYaml, File.ReadAllText(actualBackups[0]));
 			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
+		}
+
+		[Fact]
+		public void Load_TypeMismatchInYaml_BacksUpFileAndReturnsWarning() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			const string invalidTypeYaml = "copyTimeoutMs: \"not_a_number\"";
+			string configPath = temp.WriteFile("config.yaml", invalidTypeYaml);
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, configPath);
+
+			// Then
+			Assert.NotNull(actualWarning);
+			Assert.False(File.Exists(configPath));
+			string[] actualBackups = Directory.GetFiles(temp.RootPath, "config.yaml.corrupt.*.bak");
+			Assert.Single(actualBackups);
+			Assert.Equal(invalidTypeYaml, File.ReadAllText(actualBackups[0]));
+			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 		}
 
 		[Theory]
@@ -149,6 +194,32 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void Load_NullLayoutLoop_ResetsToDefaultLoop() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", "layoutLoop: null");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
+		}
+
+		[Fact]
+		public void Load_EmptyLayoutLoop_ResetsToDefaultLoop() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", "layoutLoop: []");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
+		}
+
+		[Fact]
 		public void Load_LayoutLoopWithSingleEntry_ResetsToDefaultLoop() {
 			// Given
 			using var temp = new TempDirectoryScope();
@@ -161,8 +232,7 @@ namespace Switcher.Tests {
 			AppConfig actualConfig = ConfigService.Load(configPath);
 
 			// Then
-			string[] expectedLoop = ["english", "russian"];
-			Assert.Equal(expectedLoop, actualConfig.LayoutLoop);
+			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
 		}
 
 		[Fact]
@@ -180,8 +250,7 @@ namespace Switcher.Tests {
 			AppConfig actualConfig = ConfigService.Load(configPath);
 
 			// Then
-			string[] expectedLoop = ["english", "russian"];
-			Assert.Equal(expectedLoop, actualConfig.LayoutLoop);
+			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
 		}
 
 		[Fact]
@@ -200,8 +269,7 @@ namespace Switcher.Tests {
 			AppConfig actualConfig = ConfigService.Load(configPath);
 
 			// Then
-			string[] expectedLoop = ["english", "ukrainian"];
-			Assert.Equal(expectedLoop, actualConfig.LayoutLoop);
+			Assert.Equal(["english", "ukrainian"], actualConfig.LayoutLoop);
 		}
 
 		[Fact]
@@ -247,8 +315,71 @@ namespace Switcher.Tests {
 			AppConfig actualConfig = ConfigService.Load(configPath);
 
 			// Then
-			string[] expectedProcesses = ["cmd", "wt"];
-			Assert.Equal(expectedProcesses, actualConfig.ExcludedProcesses);
+			Assert.Equal(["cmd", "wt"], actualConfig.ExcludedProcesses);
+		}
+
+		[Fact]
+		public void Load_BothAppDataAndLocalExist_PrefersAppDataConfig() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string appDataPath = temp.WriteFile(Path.Combine("appdata", "config.yaml"), "copyTimeoutMs: 900");
+			string localPath = temp.WriteFile(Path.Combine("local", "config.yaml"), "copyTimeoutMs: 300");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, null, appDataPath, localPath);
+
+			// Then
+			Assert.Null(actualWarning);
+			Assert.Equal(900, actualConfig.CopyTimeoutMs);
+		}
+
+		[Fact]
+		public void Load_OnlyLocalConfigExists_MigratesToAppDataAndLoadsIt() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string appDataPath = Path.Combine(temp.RootPath, "appdata", "Switcher", "config.yaml");
+			string localPath = temp.WriteFile(Path.Combine("local", "config.yaml"), "copyTimeoutMs: 450");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, null, appDataPath, localPath);
+
+			// Then
+			Assert.Null(actualWarning);
+			Assert.True(File.Exists(appDataPath));
+			Assert.Equal(450, actualConfig.CopyTimeoutMs);
+		}
+
+		[Fact]
+		public void Load_MigrationCopyToAppDataFails_FallsBackToLocalConfig() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			// Existing directory at appDataPath makes File.Copy fail while File.Exists(appDataPath) is false.
+			string blockingAppDataDir = temp.GetPath("appdata_dir");
+			Directory.CreateDirectory(blockingAppDataDir);
+			string localPath = temp.WriteFile(Path.Combine("local", "config.yaml"), "copyTimeoutMs: 520");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, null, blockingAppDataDir, localPath);
+
+			// Then
+			Assert.Null(actualWarning);
+			Assert.Equal(520, actualConfig.CopyTimeoutMs);
+		}
+
+		[Fact]
+		public void Load_NeitherAppDataNorLocalExists_ReturnsDefaultConfig() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string appDataPath = Path.Combine(temp.RootPath, "missing_appdata", "config.yaml");
+			string localPath = Path.Combine(temp.RootPath, "missing_local", "config.yaml");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, null, appDataPath, localPath);
+
+			// Then
+			Assert.Null(actualWarning);
+			Assert.False(File.Exists(appDataPath));
+			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 		}
 
 		[Fact]
@@ -268,16 +399,80 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void Save_TargetPathIsExistingDirectory_ReturnsFalse() {
+		public void Save_ExistingFile_OverwritesWithUpdatedContent() {
 			// Given
 			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", "copyTimeoutMs: 300");
+			var updatedConfig = new AppConfig { CopyTimeoutMs = 1200 };
+
+			// When
+			bool actualSaved = ConfigService.Save(updatedConfig, configPath);
+			AppConfig actualReloaded = ConfigService.Load(configPath);
+
+			// Then
+			Assert.True(actualSaved);
+			Assert.Equal(1200, actualReloaded.CopyTimeoutMs);
+		}
+
+		[Fact]
+		public void Save_InvalidConfigValues_NormalizesInPlaceAndPersistsNormalizedValues() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.GetPath("config.yaml");
+			var config = new AppConfig {
+				CopyTimeoutMs = 99999,
+				PasteRestoreDelayMs = 10,
+				LayoutLoop = ["onlyone"],
+				ExcludedProcesses = ["CMD.EXE", "cmd"]
+			};
+
+			// When
+			bool actualSaved = ConfigService.Save(config, configPath);
+
+			// Then
+			Assert.True(actualSaved);
+			Assert.Equal(5000, config.CopyTimeoutMs);
+			Assert.Equal(50, config.PasteRestoreDelayMs);
+			Assert.Equal(["english", "russian"], config.LayoutLoop);
+			Assert.Equal(["cmd"], config.ExcludedProcesses);
+		}
+
+		[Fact]
+		public void Save_RelativeFileNameWithoutDirectory_SavesAndCleansUpTempFile() {
+			// Given
+			string relativeFileName = $"switcher_rel_cfg_{Guid.NewGuid():N}.yaml";
+			var config = new AppConfig { CopyTimeoutMs = 700 };
+
+			try {
+				// When
+				bool actualSaved = ConfigService.Save(config, relativeFileName);
+
+				// Then
+				Assert.True(actualSaved);
+				Assert.True(File.Exists(relativeFileName));
+				Assert.False(File.Exists(relativeFileName + ".tmp"));
+			} finally {
+				if (File.Exists(relativeFileName))
+					File.Delete(relativeFileName);
+				if (File.Exists(relativeFileName + ".tmp"))
+					File.Delete(relativeFileName + ".tmp");
+			}
+		}
+
+		[Fact]
+		public void Save_TargetPathIsExistingDirectory_ReturnsFalseAndCleansUpTempFile() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string nestedDir = temp.GetPath("occupied_dir");
+			Directory.CreateDirectory(nestedDir);
 			var config = new AppConfig();
 
 			// When
-			bool actualSaved = ConfigService.Save(config, temp.RootPath);
+			bool actualSaved = ConfigService.Save(config, nestedDir);
 
 			// Then
 			Assert.False(actualSaved);
+			Assert.False(File.Exists(nestedDir + ".tmp"));
 		}
 
 		[Theory]
@@ -285,7 +480,11 @@ namespace Switcher.Tests {
 		[InlineData("  wt.exe  ", "wt")]
 		[InlineData("Code", "code")]
 		[InlineData("my.app.exe", "my.app")]
-		public void NormalizeProcessName_RawProcessInput_ReturnsLowercaseNameWithoutExeSuffix(
+		[InlineData("cmd.exe.exe", "cmd.exe")]
+		[InlineData(".exe", "")]
+		[InlineData("", "")]
+		[InlineData("   ", "")]
+		public void NormalizeProcessName_RawProcessInput_ReturnsLowercaseNameWithoutTrailingExe(
 			string rawName,
 			string expectedName
 		) {
