@@ -75,26 +75,45 @@ namespace Switcher.Tests {
 		[InlineData(0x08, "Backspace")]
 		[InlineData(0x09, "Tab")]
 		[InlineData(0x0D, "Enter")]
+		[InlineData(0x10, "Shift")]
+		[InlineData(0x11, "Ctrl")]
+		[InlineData(0x12, "Alt")]
 		[InlineData(0x13, "Pause")]
 		[InlineData(0x14, "CapsLock")]
 		[InlineData(0x1B, "Esc")]
 		[InlineData(0x20, "Space")]
 		[InlineData(0x21, "PageUp")]
+		[InlineData(0x22, "PageDown")]
+		[InlineData(0x23, "End")]
+		[InlineData(0x24, "Home")]
 		[InlineData(0x25, "Left")]
+		[InlineData(0x26, "Up")]
+		[InlineData(0x27, "Right")]
 		[InlineData(0x28, "Down")]
+		[InlineData(0x2C, "PrintScreen")]
 		[InlineData(0x2D, "Insert")]
 		[InlineData(0x2E, "Delete")]
 		[InlineData(0x31, "1")]
 		[InlineData(0x41, "A")]
 		[InlineData(0x5B, "LWin")]
+		[InlineData(0x5C, "RWin")]
+		[InlineData(0x5D, "Apps")]
 		[InlineData(0x65, "Num5")]
 		[InlineData(0x6A, "Num*")]
 		[InlineData(0x6B, "Num+")]
+		[InlineData(0x6D, "Num-")]
+		[InlineData(0x6E, "Num.")]
 		[InlineData(0x6F, "Num/")]
 		[InlineData(0x70, "F1")]
 		[InlineData(0x87, "F24")]
+		[InlineData(0x90, "NumLock")]
 		[InlineData(0x91, "ScrollLock")]
+		[InlineData(0xA0, "LShift")]
+		[InlineData(0xA1, "RShift")]
 		[InlineData(0xA2, "LCtrl")]
+		[InlineData(0xA3, "RCtrl")]
+		[InlineData(0xA4, "LAlt")]
+		[InlineData(0xA5, "RAlt")]
 		[InlineData(0xBA, ";")]
 		[InlineData(0xBB, "=")]
 		[InlineData(0xBC, ",")]
@@ -286,6 +305,18 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void GetCurrentBindingText_EmptyHotkeyList_ReturnsNull() {
+			// Given
+			using var service = CreateService(new AppConfig { HotkeyKeys = [] }).Service;
+
+			// When
+			string? actualText = service.GetCurrentBindingText();
+
+			// Then
+			Assert.Null(actualText);
+		}
+
+		[Fact]
 		public void GetCurrentBindingText_HotkeyConfigured_ReturnsFormattedString() {
 			// Given
 			using var service = CreateService(new AppConfig { HotkeyKeys = [VK_LCTRL, VK_Q] }).Service;
@@ -309,6 +340,44 @@ namespace Switcher.Tests {
 			// Then
 			Assert.True(actualOverlapsRightAlt);
 			Assert.False(actualOverlapsTab);
+		}
+
+		[Fact]
+		public void Reinstall_WithoutHookThreadOrAfterDispose_DoesNotThrow() {
+			// Given
+			var (service, _) = CreateService();
+
+			// When
+			Exception? actualBeforeDispose = Record.Exception(() => service.Reinstall());
+			service.Dispose();
+			Exception? actualAfterDispose = Record.Exception(() => service.Reinstall());
+
+			// Then
+			Assert.Null(actualBeforeDispose);
+			Assert.Null(actualAfterDispose);
+		}
+
+		[Fact]
+		public void ClearPressedKeys_WhileHotkeyHeld_ResetsHoldAndSuppressesStillHeldMainKeyUntilKeyUp() {
+			// Given
+			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [VK_LCTRL, VK_Q] });
+			using var _ = service;
+			int releasedCount = 0;
+			service.HotkeyReleased += () => releasedCount++;
+			PressKey(service, platform, VK_LCTRL);
+			PressKey(service, platform, VK_Q);
+
+			// When: ClearPressedKeys called while Q is still physically down
+			service.ClearPressedKeys();
+			bool actualQRepeatEaten = PressKey(service, platform, VK_Q);
+			bool actualQUpEaten = ReleaseKey(service, platform, VK_Q);
+			bool actualFreshQDownEaten = PressKey(service, platform, VK_Q);
+
+			// Then: no HotkeyReleased fired, Q suppressed until keyup, next fresh Q passes through
+			Assert.Equal(0, releasedCount);
+			Assert.True(actualQRepeatEaten);
+			Assert.True(actualQUpEaten);
+			Assert.False(actualFreshQDownEaten);
 		}
 
 		[Fact]
@@ -425,6 +494,21 @@ namespace Switcher.Tests {
 
 			// When
 			PressKey(service, platform, VK_LWIN);
+			bool actualQEaten = PressKey(service, platform, VK_Q);
+
+			// Then
+			Assert.True(actualQEaten);
+			Assert.Equal(1, platform.MenuMaskSendCount);
+		}
+
+		[Fact]
+		public void ProcessKeyEvent_RightWinComboTriggered_SendsMenuMaskKey() {
+			// Given
+			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [0x5C, VK_Q] });
+			using var _ = service;
+
+			// When
+			PressKey(service, platform, 0x5C);
 			bool actualQEaten = PressKey(service, platform, VK_Q);
 
 			// Then
@@ -550,6 +634,25 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void ProcessKeyEvent_StaleSuppressedAndEatenKeysPhysicallyReleased_PrunesBeforeNextPress() {
+			// Given: Q moved to _suppressedUntilUp via ClearPressedKeys, then physically released without hook keyup
+			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [VK_LCTRL, VK_Q] });
+			using var _ = service;
+			PressKey(service, platform, VK_LCTRL);
+			PressKey(service, platform, VK_Q);
+			service.ClearPressedKeys();
+			platform.PhysicallyDownKeys.Clear();
+
+			// When: another key press triggers prune, then fresh Q is pressed
+			PressKey(service, platform, VK_A);
+			ReleaseKey(service, platform, VK_A);
+			bool actualQDownEaten = PressKey(service, platform, VK_Q);
+
+			// Then: stale Q in _suppressedUntilUp was pruned so fresh Q passes through
+			Assert.False(actualQDownEaten);
+		}
+
+		[Fact]
 		public void IsPaused_SetTrueWhileIdle_IgnoresHotkeyPresses() {
 			// Given
 			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [VK_CAPS] });
@@ -567,7 +670,7 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void IsPaused_SetTrueWhileHotkeyHeld_ImmediatelyFiresHotkeyCanceled() {
+		public void IsPaused_SetTrueWhileHotkeyHeld_CancelsHotkeySetsFlagAndSuppressesHeldKeyUntilKeyUp() {
 			// Given
 			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [VK_CAPS] });
 			using var _ = service;
@@ -577,9 +680,37 @@ namespace Switcher.Tests {
 
 			// When
 			service.IsPaused = true;
+			bool actualRepeatEaten = PressKey(service, platform, VK_CAPS);
+			bool actualUpEaten = ReleaseKey(service, platform, VK_CAPS);
+			bool actualNextPressEaten = PressKey(service, platform, VK_CAPS);
 
 			// Then
+			Assert.True(service.IsPaused);
 			Assert.Equal(1, cancelCount);
+			Assert.True(actualRepeatEaten);
+			Assert.True(actualUpEaten);
+			Assert.False(actualNextPressEaten);
+		}
+
+		[Fact]
+		public void IsPaused_SetFalseAfterPause_ResumesHotkeyDetection() {
+			// Given
+			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [VK_CAPS] });
+			using var _ = service;
+			int heldCount = 0;
+			service.HotkeyHeldDown += () => heldCount++;
+			service.IsPaused = true;
+			PressKey(service, platform, VK_CAPS);
+			ReleaseKey(service, platform, VK_CAPS);
+
+			// When
+			service.IsPaused = false;
+			bool actualEaten = PressKey(service, platform, VK_CAPS);
+
+			// Then
+			Assert.False(service.IsPaused);
+			Assert.True(actualEaten);
+			Assert.Equal(1, heldCount);
 		}
 
 		#endregion
@@ -649,7 +780,7 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void StartCapturing_TwoKeyComboPressedAndReleased_CapturesComboAndUpdatesDisplay() {
+		public void StartCapturing_TwoKeyComboPressedAndReleased_CapturesComboEatsMainKeyUpAndPassesModifierKeyUp() {
 			// Given
 			var (service, platform) = CreateService();
 			using var _ = service;
@@ -661,19 +792,30 @@ namespace Switcher.Tests {
 			service.StartCapturing(singleKey: false);
 
 			// When
-			PressKey(service, platform, VK_LCTRL);
-			PressKey(service, platform, VK_LCTRL); // duplicate auto-repeat ignored
-			PressKey(service, platform, VK_Q);
-			ReleaseKey(service, platform, VK_Q);
-			ReleaseKey(service, platform, VK_LCTRL);
+			bool actualCtrlDownEaten = PressKey(service, platform, VK_LCTRL);
+			bool actualCtrlRepeatEaten = PressKey(service, platform, VK_LCTRL);
+			bool actualQDownEaten = PressKey(service, platform, VK_Q);
+			bool actualQUpEaten = ReleaseKey(service, platform, VK_Q);
+			bool actualCtrlUpEaten = ReleaseKey(service, platform, VK_LCTRL);
 
 			// Then
+			Assert.True(actualCtrlDownEaten);
+			Assert.True(actualCtrlRepeatEaten);
+			Assert.True(actualQDownEaten);
+			Assert.True(actualQUpEaten);
+			Assert.False(actualCtrlUpEaten);
 			Assert.Equal(["LCtrl", "LCtrl + Q"], displays);
 			Assert.Equal([VK_LCTRL, VK_Q], actualCombo);
 		}
 
-		[Fact]
-		public void StartCapturing_AllowedSingleHotkeyCapsLockReleased_CapturesSingleKey() {
+		[Theory]
+		[InlineData(0x13)] // Pause
+		[InlineData(0x14)] // CapsLock
+		[InlineData(0x2D)] // Insert
+		[InlineData(0x91)] // ScrollLock
+		[InlineData(0x70)] // F1 (lower bound)
+		[InlineData(0x87)] // F24 (upper bound)
+		public void StartCapturing_AllowedSingleHotkeyReleased_CapturesSingleKey(int allowedVk) {
 			// Given
 			var (service, platform) = CreateService();
 			using var _ = service;
@@ -683,15 +825,18 @@ namespace Switcher.Tests {
 			service.StartCapturing(singleKey: false);
 
 			// When
-			PressKey(service, platform, VK_CAPS);
-			ReleaseKey(service, platform, VK_CAPS);
+			PressKey(service, platform, allowedVk);
+			ReleaseKey(service, platform, allowedVk);
 
 			// Then
-			Assert.Equal([VK_CAPS], actualCombo);
+			Assert.Equal([allowedVk], actualCombo);
 		}
 
-		[Fact]
-		public void StartCapturing_DisallowedSingleLetterReleased_ClearsCapturedWithoutCommitting() {
+		[Theory]
+		[InlineData(0x41)] // A
+		[InlineData(0x6F)] // Num/ (just below F1)
+		[InlineData(0x88)] // Unassigned (just above F24)
+		public void StartCapturing_DisallowedSingleKeyReleased_ClearsCapturedWithoutCommitting(int disallowedVk) {
 			// Given
 			var (service, platform) = CreateService();
 			using var _ = service;
@@ -700,9 +845,9 @@ namespace Switcher.Tests {
 			service.HotkeyCaptured += c => actualCombo = c;
 			service.StartCapturing(singleKey: false);
 
-			// When: press and release 'A' alone -> rejected -> then press CapsLock -> succeeds alone
-			PressKey(service, platform, VK_A);
-			ReleaseKey(service, platform, VK_A);
+			// When: disallowed key released alone -> rejected -> then CapsLock captured alone
+			PressKey(service, platform, disallowedVk);
+			ReleaseKey(service, platform, disallowedVk);
 			Assert.Null(actualCombo);
 
 			PressKey(service, platform, VK_CAPS);
@@ -776,6 +921,103 @@ namespace Switcher.Tests {
 
 			// Then
 			Assert.Equal([VK_LCTRL, VK_Q], actualCombo);
+		}
+
+		[Fact]
+		public async Task StartCapturing_SingleKeyTimeoutWithNoKeys_FiresListeningCanceledAndIdling() {
+			// Given
+			var (service, _) = CreateService();
+			using var _ = service;
+			var canceledTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			var stoppedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			service.ListeningCanceled += () => canceledTcs.TrySetResult();
+			service.ListeningStopped += () => stoppedTcs.TrySetResult();
+
+			// When
+			service.StartCapturing(singleKey: true);
+			await Task.WhenAll(canceledTcs.Task, stoppedTcs.Task).WaitAsync(TimeSpan.FromSeconds(3));
+
+			// Then
+			Assert.True(canceledTcs.Task.IsCompletedSuccessfully);
+			Assert.True(stoppedTcs.Task.IsCompletedSuccessfully);
+		}
+
+		[Fact]
+		public async Task StartCapturing_ComboTimeoutWithDisallowedSingleKeyHeld_FiresListeningCanceled() {
+			// Given: 'A' stays held down until timeout elapses
+			var (service, platform) = CreateService();
+			using var _ = service;
+			var allowCountdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			platform.DelayHandler = async (_, token) => await allowCountdown.Task.WaitAsync(token);
+
+			var canceledTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			int capturedCount = 0;
+			service.HotkeyCaptured += _ => capturedCount++;
+			service.ListeningCanceled += () => canceledTcs.TrySetResult();
+
+			service.StartCapturing(singleKey: false);
+			PressKey(service, platform, VK_A);
+
+			// When
+			allowCountdown.SetResult();
+			await canceledTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+			// Then
+			Assert.Equal(0, capturedCount);
+		}
+
+		[Fact]
+		public async Task StartCapturing_RestartedWhileActive_CancelsOldTimerWithoutFiringStopped() {
+			// Given: first capture waits on gate1; second capture waits indefinitely
+			var (service, platform) = CreateService();
+			using var _ = service;
+			int delayCalls = 0;
+			var firstDelayStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			platform.DelayHandler = async (_, token) => {
+				if (Interlocked.Increment(ref delayCalls) == 1)
+					firstDelayStarted.TrySetResult();
+				await Task.Delay(Timeout.Infinite, token);
+			};
+
+			int stoppedCount = 0;
+			int? actualSingle = null;
+			service.ListeningStopped += () => stoppedCount++;
+			service.SingleKeyCaptured += k => actualSingle = k;
+
+			service.StartCapturing(singleKey: false);
+			await firstDelayStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+			// When: restart capture as singleKey without firing ListeningStopped for the first session
+			service.StartCapturing(singleKey: true);
+			Assert.Equal(0, stoppedCount);
+
+			PressKey(service, platform, VK_TAB);
+
+			// Then
+			Assert.Equal(VK_TAB, actualSingle);
+			Assert.Equal(1, stoppedCount);
+		}
+
+		[Fact]
+		public async Task StartCapturing_DelayThrowsUnexpectedException_HandlesGracefullyWithoutStoppingUnexpectedly() {
+			// Given
+			var (service, platform) = CreateService();
+			using var _ = service;
+			var threwTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			platform.DelayHandler = (_, _) => {
+				threwTcs.TrySetResult();
+				throw new InvalidOperationException("Simulated timer failure");
+			};
+			int canceledCount = 0;
+			service.ListeningCanceled += () => canceledCount++;
+
+			// When
+			service.StartCapturing(singleKey: false);
+			await threwTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+			service.StopCapturing();
+
+			// Then
+			Assert.Equal(0, canceledCount);
 		}
 
 		[Fact]

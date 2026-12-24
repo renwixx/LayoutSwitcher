@@ -63,7 +63,7 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_ConcurrentCallWhileBusy_ReturnsBusyImmediately() {
+		public async Task SwitchToSpecificLayoutAsync_ConcurrentCallWhileBusy_ReturnsBusyAndReleasesLockAfterCompletion() {
 			// Given
 			var (service, platform) = CreateService();
 			var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -77,13 +77,32 @@ namespace Switcher.Tests {
 			Task<SwitchOutcome> firstCall = service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
 			await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
-			// When
+			// When: second call hits busy lock, first finishes, third call runs after lock released
 			SwitchOutcome actualSecondOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+			gate.SetResult();
+			SwitchOutcome actualFirstOutcome = await firstCall.WaitAsync(TimeSpan.FromSeconds(2));
+			SwitchOutcome actualThirdOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
 
 			// Then
-			gate.SetResult();
-			await firstCall.WaitAsync(TimeSpan.FromSeconds(2));
 			Assert.Equal(SwitchOutcome.Busy, actualSecondOutcome);
+			Assert.Equal(SwitchOutcome.Switched, actualFirstOutcome);
+			Assert.Equal(SwitchOutcome.Switched, actualThirdOutcome);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_ModifiersPressedThenReleased_WaitsAndCompletesSwitch() {
+			// Given: modifiers stay pressed for 2 polls, then release on poll 3
+			var (service, platform) = CreateService();
+			int pollCount = 0;
+			platform.ModifierPressedHandler = () => ++pollCount <= 2;
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal(3, pollCount);
 		}
 
 		[Fact]
@@ -133,6 +152,25 @@ namespace Switcher.Tests {
 			Assert.Equal(SwitchOutcome.ExcludedProcess, actualOutcome);
 			Assert.Equal(0, platform.CtrlCCount);
 			Assert.Equal(0, platform.ClearCount);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_ProcessNameNull_ProceedsWithoutExcluding() {
+			// Given
+			var (service, platform) = CreateService();
+			platform.ProcessName = null;
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync(
+				"russian",
+				false,
+				["english", "russian"],
+				excludedProcesses: ["cmd", "wt"]
+			);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
 		}
 
 		[Fact]
@@ -245,6 +283,23 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_CopyTimesOutWithUnknownElevationWhenCurrentElevated_ReturnsCopyTimeout() {
+			// Given
+			var (service, platform) = CreateService();
+			platform.IncrementClipboardSequenceOnCtrlC = false;
+			platform.IsCurrentProcessElevated = true;
+			platform.TargetProcessElevated = null;
+			platform.InitialClipboardBackup = "KEEP_ME";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", true, copyTimeoutMs: 100);
+
+			// Then
+			Assert.Equal(SwitchOutcome.CopyTimeout, actualOutcome);
+			Assert.Equal("KEEP_ME", platform.LastRestoredBackup);
+		}
+
+		[Fact]
 		public async Task SwitchToSpecificLayoutAsync_ClipboardHasNoTextAfterCopy_ReturnsNoSelectionAndRestoresClipboard() {
 			// Given
 			var (service, platform) = CreateService();
@@ -257,6 +312,23 @@ namespace Switcher.Tests {
 			// Then
 			Assert.Equal(SwitchOutcome.NoSelection, actualOutcome);
 			Assert.Equal(0, platform.CtrlVCount);
+			Assert.Equal("KEEP_ME", platform.LastRestoredBackup);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_GetClipboardTextThrowsAllRetries_ReturnsNoSelectionAndRestoresBackup() {
+			// Given: clipboard contains text, but GetClipboardText throws on all 5 retries
+			var (service, platform) = CreateService();
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+			platform.GetTextFailCount = 5;
+			platform.InitialClipboardBackup = "KEEP_ME";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.NoSelection, actualOutcome);
+			Assert.Equal(5, platform.GetTextAttempts);
 			Assert.Equal("KEEP_ME", platform.LastRestoredBackup);
 		}
 
@@ -292,6 +364,91 @@ namespace Switcher.Tests {
 			Assert.Equal(5, platform.SetTextAttempts);
 			Assert.Equal(0, platform.CtrlVCount);
 			Assert.Equal("KEEP_ME", platform.LastRestoredBackup);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_AfterFailedSwitch_ReleasesLockForNextCall() {
+			// Given
+			var (service, platform) = CreateService();
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+			platform.SetTextFailCount = 5;
+			SwitchOutcome firstOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+			Assert.Equal(SwitchOutcome.Failed, firstOutcome);
+
+			// When: fix failure condition and invoke again
+			platform.SetTextFailCount = 0;
+			SwitchOutcome actualSecondOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualSecondOutcome);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_ChangeLanguageTrueButTargetHasNoLangIdOrHkl_DoesNotPostLayoutChange() {
+			// Given
+			var converter = new LayoutConverterService([
+				new() { Name = "english", IsBase = true, LangIds = [0x0409] },
+				new() { Name = "custom", BaseChars = "abc", TargetChars = "xyz" }
+			]);
+			var (service, platform) = CreateService(converter);
+			platform.CopiedTextOnCtrlC = "abc";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("custom", changeLanguage: true, ["english", "custom"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Empty(platform.PostedLangRequests);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_ClipboardStaysLockedPastUnlockTimeout_StillCompletesSwitch() {
+			// Given: GetOpenClipboardWindow always reports locked (> 120 ms / 10 ms = 12 polls)
+			var (service, platform) = CreateService();
+			for (int i = 0; i < 30; i++)
+				platform.OpenClipboardWindowSequence.Enqueue(new IntPtr(0xBEEF));
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_CopyTimeoutBelowLowerBound_ClampsPollingTo100Ms() {
+			// Given: copyTimeoutMs = 10 should clamp to 100 ms (10 ticks of 10 ms)
+			var (service, platform) = CreateService();
+			platform.IncrementClipboardSequenceOnCtrlC = false;
+			platform.InitialClipboardBackup = null;
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, copyTimeoutMs: 10);
+
+			// Then
+			Assert.Equal(SwitchOutcome.CopyTimeout, actualOutcome);
+			Assert.Equal(10, platform.RecordedDelays.Count(d => d == 10));
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_PasteRestoreDelayAboveUpperBound_ClampsRemainingDelayToAtMost3000Ms() {
+			// Given: pasteRestoreDelayMs = 99999 should clamp to 3000 ms
+			var (service, platform) = CreateService();
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync(
+				"russian",
+				false,
+				["english", "russian"],
+				pasteRestoreDelayMs: 99999
+			);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			int actualFinalPasteDelay = platform.RecordedDelays[^1];
+			Assert.InRange(actualFinalPasteDelay, 2500, 3000);
 		}
 
 		[Fact]

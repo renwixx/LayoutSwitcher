@@ -159,6 +159,22 @@ namespace Switcher.Tests {
 			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 		}
 
+		[Fact]
+		public void Load_CorruptYamlLockedByOpenHandle_StillResetsToDefaultsWithWarning() {
+			// Given: open handle without FileShare.Delete blocks File.Move in BackupCorruptFile
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", "hotkeyKeys: [[[ broken");
+			using var lockStream = new FileStream(configPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, configPath);
+
+			// Then
+			Assert.NotNull(actualWarning);
+			Assert.True(File.Exists(configPath));
+			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
+		}
+
 		[Theory]
 		[InlineData(99, 100)]
 		[InlineData(100, 100)]
@@ -438,25 +454,20 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void Save_RelativeFileNameWithoutDirectory_SavesAndCleansUpTempFile() {
-			// Given
-			string relativeFileName = $"switcher_rel_cfg_{Guid.NewGuid():N}.yaml";
+		public void Save_RelativePathInsideTempDirectory_SavesAndCleansUpTempFile() {
+			// Given: relative path resolves inside TempDirectoryScope so build output directory is never touched
+			using var temp = new TempDirectoryScope();
+			string absoluteTarget = temp.GetPath("rel_config.yaml");
+			string relativeTarget = Path.GetRelativePath(Environment.CurrentDirectory, absoluteTarget);
 			var config = new AppConfig { CopyTimeoutMs = 700 };
 
-			try {
-				// When
-				bool actualSaved = ConfigService.Save(config, relativeFileName);
+			// When
+			bool actualSaved = ConfigService.Save(config, relativeTarget);
 
-				// Then
-				Assert.True(actualSaved);
-				Assert.True(File.Exists(relativeFileName));
-				Assert.False(File.Exists(relativeFileName + ".tmp"));
-			} finally {
-				if (File.Exists(relativeFileName))
-					File.Delete(relativeFileName);
-				if (File.Exists(relativeFileName + ".tmp"))
-					File.Delete(relativeFileName + ".tmp");
-			}
+			// Then
+			Assert.True(actualSaved);
+			Assert.True(File.Exists(absoluteTarget));
+			Assert.False(File.Exists(absoluteTarget + ".tmp"));
 		}
 
 		[Fact]

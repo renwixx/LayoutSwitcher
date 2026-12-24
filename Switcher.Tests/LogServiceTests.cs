@@ -80,6 +80,46 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void Write_SecondRotationWhenLogOldExists_OverwritesExistingLogOldTxt() {
+			// Given
+			LogService.ScopedMaxLogBytes.Value = 64;
+			LogService.Info("Entry one exceeding sixty-four bytes to trigger first rotation cleanly");
+			LogService.Info("Entry two exceeding sixty-four bytes to trigger second rotation cleanly");
+
+			// When
+			LogService.Info("Entry three in fresh log");
+
+			// Then
+			string oldLogPath = _temp.GetPath("log.old.txt");
+			string actualOldLog = File.ReadAllText(oldLogPath);
+			Assert.Contains("Entry two", actualOldLog);
+			Assert.DoesNotContain("Entry one", actualOldLog);
+			Assert.Contains("Entry three in fresh log", File.ReadAllText(LogService.LogFilePath));
+		}
+
+		[Fact]
+		public async Task Write_ConcurrentCallsFromMultipleThreads_PersistsAllEntriesWithoutLoss() {
+			// Given
+			string scopedDir = _temp.RootPath;
+			Task[] writers = Enumerable.Range(0, 8)
+				.Select(workerId => Task.Run(() => {
+					LogService.ScopedLogDirectory.Value = scopedDir;
+					for (int i = 0; i < 10; i++)
+						LogService.Info($"worker-{workerId}-msg-{i}");
+				}))
+				.ToArray();
+
+			// When
+			await Task.WhenAll(writers);
+
+			// Then
+			string[] actualLines = File.ReadAllLines(LogService.LogFilePath);
+			Assert.Equal(80, actualLines.Length);
+			Assert.Contains(actualLines, l => l.Contains("worker-0-msg-0"));
+			Assert.Contains(actualLines, l => l.Contains("worker-7-msg-9"));
+		}
+
+		[Fact]
 		public void Write_LogDirectoryBlockedByExistingFile_DoesNotThrow() {
 			// Given
 			string blockingFile = _temp.WriteFile("not_a_directory", "content");

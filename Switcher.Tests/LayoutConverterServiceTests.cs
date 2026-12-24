@@ -555,6 +555,23 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void ConvertToTarget_TokenWithUnrecognizedNonLetterSymbol_DoesNotExpandCandidatesToOtherLayouts() {
+			// Given: '★' is non-letter and unrecognized in [english, russian]; 'z' is in both english and german,
+			// while '★' is mapped ONLY in an extra layout outside activeLayouts
+			var converter = new LayoutConverterService([
+				CreateBaseEnglishLayout(),
+				new() { Name = "russian", DisplayCode = "RU", Parent = "english", LangIds = [0x0419], BaseChars = "z", TargetChars = "я" },
+				new() { Name = "extra", DisplayCode = "EX", Parent = "english", BaseChars = "az", TargetChars = "★w" }
+			]);
+
+			// When: activeLayouts is [english, russian]; token "★z" has non-letter '★' so candidates stay [english, russian]
+			string actualText = converter.ConvertToTarget("★z", "russian", out _, ["english", "russian"], "english");
+
+			// Then: english maps 'z' -> 'я' (if expanded to 'extra', 'extra' would score higher on '★' and fail to convert 'z' to 'я')
+			Assert.Equal("★я", actualText);
+		}
+
+		[Fact]
 		public void ConvertToTarget_ActiveLayoutsWithFewerThanTwoValidEntries_FallsBackToAllCompiledLayouts() {
 			// Given
 			var converter = CreateStaticConverter();
@@ -698,6 +715,125 @@ namespace Switcher.Tests {
 
 			// Then
 			Assert.DoesNotContain("french", converter.AvailableLayouts);
+		}
+
+		[Fact]
+		public void OverlayInstalledWindowsLayouts_EmptyInstalledHkls_PreservesYamlLayouts() {
+			// Given
+			var provider = new FakeSystemLayoutProvider();
+
+			// When
+			var converter = new LayoutConverterService(LayoutConverterService.GetFallbackDefinitions(), provider);
+
+			// Then
+			Assert.Equal(4, converter.AvailableLayouts.Count());
+			Assert.Contains("english", converter.AvailableLayouts);
+		}
+
+		[Fact]
+		public void OverlayInstalledWindowsLayouts_InvalidLangIdCausingCultureNotFound_UsesHexNameAndPlaceholderCode() {
+			// Given: 0xFFFF is not a valid CultureInfo LCID
+			var invalidLangHkl = new IntPtr(0x0001FFFF);
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(invalidLangHkl, FakeSystemLayoutProvider.CreateAsciiIdentityMap());
+
+			// When
+			var converter = new LayoutConverterService([CreateBaseEnglishLayout()], provider);
+
+			// Then
+			Assert.Contains("layout_ffff", converter.AvailableLayouts);
+			Assert.Equal("??", converter.GetDisplayCode("layout_ffff"));
+			Assert.Equal("layout_ffff", converter.GetLayoutNameByHkl(invalidLangHkl));
+		}
+
+		[Fact]
+		public void ResolveLayoutVariantName_DeviceLayoutIdMask_LooksUpByLayoutId() {
+			// Given: hiWord = 0xF002 -> (hiWord & 0xF000) == 0xF000 -> targetLayoutId = "0002"
+			var dvorakHkl = new IntPtr(0xF0020409);
+
+			// When
+			string? actualVariant = LayoutConverterService.ResolveLayoutVariantName(
+				dvorakHkl,
+				0x0409,
+				lookupByKlid: _ => null,
+				lookupByLayoutId: id => id == "0002" ? "United States-Dvorak" : null
+			);
+
+			// Then
+			Assert.Equal("United States-Dvorak", actualVariant);
+		}
+
+		[Fact]
+		public void ResolveLayoutVariantName_StandardHkl_MatchesFullHiWordAndLangIdKlidFirst() {
+			// Given
+			var hkl = new IntPtr(0x00010409);
+
+			// When
+			string? actualVariant = LayoutConverterService.ResolveLayoutVariantName(
+				hkl,
+				0x0409,
+				lookupByKlid: klid => klid switch {
+					"00010409" => "Full Match",
+					"00000001" => "HiWord Match",
+					"00000409" => "LangId Match",
+					_ => null
+				},
+				lookupByLayoutId: _ => null
+			);
+
+			// Then
+			Assert.Equal("Full Match", actualVariant);
+		}
+
+		[Fact]
+		public void ResolveLayoutVariantName_StandardHkl_FallsBackToHiWordKlid() {
+			// Given
+			var hkl = new IntPtr(0x00010409);
+
+			// When
+			string? actualVariant = LayoutConverterService.ResolveLayoutVariantName(
+				hkl,
+				0x0409,
+				lookupByKlid: klid => klid == "00000001" ? "HiWord Match" : null,
+				lookupByLayoutId: _ => null
+			);
+
+			// Then
+			Assert.Equal("HiWord Match", actualVariant);
+		}
+
+		[Fact]
+		public void ResolveLayoutVariantName_StandardHkl_FallsBackToLangIdKlid() {
+			// Given
+			var hkl = new IntPtr(0x00010409);
+
+			// When
+			string? actualVariant = LayoutConverterService.ResolveLayoutVariantName(
+				hkl,
+				0x0409,
+				lookupByKlid: klid => klid == "00000409" ? "LangId Match" : null,
+				lookupByLayoutId: _ => null
+			);
+
+			// Then
+			Assert.Equal("LangId Match", actualVariant);
+		}
+
+		[Fact]
+		public void ResolveLayoutVariantName_NoKlidOrLayoutIdFound_ReturnsNull() {
+			// Given
+			var hkl = new IntPtr(0x00010409);
+
+			// When
+			string? actualVariant = LayoutConverterService.ResolveLayoutVariantName(
+				hkl,
+				0x0409,
+				lookupByKlid: _ => "   ",
+				lookupByLayoutId: _ => null
+			);
+
+			// Then
+			Assert.Null(actualVariant);
 		}
 
 		[Fact]
@@ -1200,6 +1336,85 @@ namespace Switcher.Tests {
 			// Then
 			string actualWarning = Assert.Single(converter.LoadWarnings);
 			Assert.Contains("Failed to parse layouts.yaml", actualWarning);
+			Assert.Contains("english", converter.AvailableLayouts);
+			Assert.Contains("russian", converter.AvailableLayouts);
+		}
+
+		[Fact]
+		public void Constructor_AppDataAndLocalLayoutsBothExist_PrefersAppDataFile() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string appDataPath = temp.WriteFile(Path.Combine("appdata", "layouts.yaml"), """
+				layouts:
+				  - name: fromAppData
+				    displayCode: AD
+				    isBase: true
+				""");
+			string localPath = temp.WriteFile(Path.Combine("local", "layouts.yaml"), """
+				layouts:
+				  - name: fromLocal
+				    displayCode: LC
+				    isBase: true
+				""");
+
+			// When
+			var converter = new LayoutConverterService(false, null, appDataPath, localPath);
+
+			// Then
+			Assert.Equal(["fromAppData"], converter.AvailableLayouts);
+			Assert.Equal("AD", converter.GetDisplayCode("fromAppData"));
+		}
+
+		[Fact]
+		public void Constructor_OnlyLocalLayoutsExists_LoadsLocalFile() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string appDataPath = temp.GetPath(Path.Combine("appdata", "layouts.yaml"));
+			string localPath = temp.WriteFile(Path.Combine("local", "layouts.yaml"), """
+				layouts:
+				  - name: fromLocal
+				    displayCode: LC
+				    isBase: true
+				""");
+
+			// When
+			var converter = new LayoutConverterService(false, null, appDataPath, localPath);
+
+			// Then
+			Assert.Equal(["fromLocal"], converter.AvailableLayouts);
+			Assert.False(File.Exists(appDataPath));
+		}
+
+		[Fact]
+		public void Constructor_NeitherAppDataNorLocalLayoutsExists_SavesDefaultLayoutsFileToAppData() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string appDataPath = temp.GetPath(Path.Combine("appdata", "Switcher", "layouts.yaml"));
+			string localPath = temp.GetPath(Path.Combine("local", "layouts.yaml"));
+
+			// When
+			var converter = new LayoutConverterService(false, null, appDataPath, localPath);
+
+			// Then
+			Assert.True(File.Exists(appDataPath));
+			Assert.Empty(converter.LoadWarnings);
+			Assert.Contains("english", converter.AvailableLayouts);
+			Assert.Contains("russian", converter.AvailableLayouts);
+		}
+
+		[Fact]
+		public void Constructor_DefaultLayoutsSaveDestinationBlocked_StillCompilesFallbackDefaults() {
+			// Given: directory at appDataPath makes File.WriteAllText fail cleanly inside SaveDefaultLayoutsFile
+			using var temp = new TempDirectoryScope();
+			string blockingAppDataDir = temp.GetPath("appdata_dir");
+			Directory.CreateDirectory(blockingAppDataDir);
+			string localPath = temp.GetPath("missing_local.yaml");
+
+			// When
+			var converter = new LayoutConverterService(false, null, blockingAppDataDir, localPath);
+
+			// Then
+			Assert.Empty(converter.LoadWarnings);
 			Assert.Contains("english", converter.AvailableLayouts);
 			Assert.Contains("russian", converter.AvailableLayouts);
 		}

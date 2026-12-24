@@ -42,6 +42,7 @@ namespace Switcher.Tests.TestSupport {
 		public string? LastWrittenClipboardText { get; private set; }
 		public object? LastRestoredBackup { get; private set; }
 		public List<(IntPtr Hwnd, IntPtr Hkl)> PostedLangRequests { get; } = [];
+		public List<int> RecordedDelays { get; } = [];
 
 		private string? _clipboardText;
 
@@ -133,6 +134,7 @@ namespace Switcher.Tests.TestSupport {
 		}
 
 		public Task DelayAsync(int milliseconds, CancellationToken cancellationToken = default) {
+			RecordedDelays.Add(milliseconds);
 			if (DelayHandler != null)
 				return DelayHandler(milliseconds, cancellationToken);
 
