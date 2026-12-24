@@ -2,12 +2,30 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
-      - '[0-9]*.[0-9]*'
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version part to bump (ignored if explicit version is set)'
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: 'Explicit version in x.y.z format (e.g. 1.3.0), optional'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-master
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
@@ -16,6 +34,202 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate version and generate changelog
+        id: meta
+        shell: pwsh
+        env:
+          MANUAL_VERSION: ${{ inputs.version }}
+          BUMP_TYPE: ${{ inputs.bump }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          git fetch --tags --force
+
+          function Parse-SemVer([string]$raw) {
+            if ($raw -match '^[vV]?(\d+)\.(\d+)(?:\.(\d+))?$') {
+              return [version]::new(
+                [int]$Matches[1],
+                [int]$Matches[2],
+                $(if ($Matches[3]) { [int]$Matches[3] } else { 0 })
+              )
+            }
+            return $null
+          }
+
+          $allTags = @(git tag -l | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+
+          $parsedAll = @(
+            foreach ($t in $allTags) {
+              $v = Parse-SemVer $t.Trim()
+              if ($null -ne $v) {
+                [pscustomobject]@{
+                  Tag         = $t.Trim()
+                  Version     = $v
+                  IsThreePart = ($t.Trim() -match '^[vV]?\d+\.\d+\.\d+$')
+                }
+              }
+            }
+          ) | Sort-Object -Property @(
+            @{ Expression = { $_.Version }; Descending = $true },
+            @{ Expression = { $_.IsThreePart }; Descending = $true }
+          )
+
+          $mergedTags = @(git tag --merged HEAD | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          $parsedMerged = @(
+            foreach ($t in $mergedTags) {
+              $v = Parse-SemVer $t.Trim()
+              if ($null -ne $v) {
+                [pscustomobject]@{
+                  Tag         = $t.Trim()
+                  Version     = $v
+                  IsThreePart = ($t.Trim() -match '^[vV]?\d+\.\d+\.\d+$')
+                }
+              }
+            }
+          ) | Sort-Object -Property @(
+            @{ Expression = { $_.Version }; Descending = $true },
+            @{ Expression = { $_.IsThreePart }; Descending = $true }
+          )
+
+          [xml]$csproj = Get-Content -Path 'Switcher.csproj' -Raw
+          $csprojRaw = ($csproj.Project.PropertyGroup.Version | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+          $csprojVer = if ($csprojRaw) { Parse-SemVer $csprojRaw.Trim() } else { $null }
+          if ($null -eq $csprojVer) { $csprojVer = [version]::new(1, 0, 0) }
+
+          $manualVersion = if ($env:MANUAL_VERSION) { $env:MANUAL_VERSION.Trim() } else { '' }
+          $bump = if ($env:BUMP_TYPE) { $env:BUMP_TYPE.Trim().ToLowerInvariant() } else { 'patch' }
+
+          if ($manualVersion -ne '') {
+            if ($manualVersion -notmatch '^\d+\.\d+\.\d+$') {
+              throw "Invalid version '$manualVersion'. Expected x.y.z (e.g. 1.2.1)."
+            }
+            $manualParsed = Parse-SemVer $manualVersion
+            $existingSameVer = $parsedAll | Where-Object { $_.Version -eq $manualParsed } | Select-Object -First 1
+            if ($null -ne $existingSameVer) {
+              throw "Version '$manualVersion' already exists (tag '$($existingSameVer.Tag)')."
+            }
+            $nextVersion = $manualVersion
+          } else {
+            $existingVersions = [System.Collections.Generic.HashSet[version]]::new()
+            foreach ($entry in $parsedAll) { [void]$existingVersions.Add($entry.Version) }
+
+            $latest = $parsedAll | Select-Object -First 1
+            if ($null -eq $latest) {
+              $candidate = $csprojVer
+            } else {
+              $lv = $latest.Version
+              $candidate = switch ($bump) {
+                'major' { [version]::new($lv.Major + 1, 0, 0) }
+                'minor' { [version]::new($lv.Major, $lv.Minor + 1, 0) }
+                default { [version]::new($lv.Major, $lv.Minor, $lv.Build + 1) }
+              }
+              if ($csprojVer -gt $candidate) {
+                $candidate = $csprojVer
+              }
+            }
+
+            while ($existingVersions.Contains($candidate)) {
+              $candidate = [version]::new($candidate.Major, $candidate.Minor, $candidate.Build + 1)
+            }
+            $nextVersion = $candidate.ToString(3)
+          }
+
+          $prevTagEntry = $parsedMerged | Select-Object -First 1
+          $prevTag = if ($null -ne $prevTagEntry) { $prevTagEntry.Tag } else { '' }
+
+          $range = if ($prevTag -ne '') { "$prevTag..HEAD" } else { 'HEAD' }
+          $rawCommits = @(git -c i18n.logOutputEncoding=UTF-8 log $range --no-merges --format='%h%x1f%s')
+
+          $features = [System.Collections.Generic.List[string]]::new()
+          $fixes = [System.Collections.Generic.List[string]]::new()
+          $improvements = [System.Collections.Generic.List[string]]::new()
+          $maintenance = [System.Collections.Generic.List[string]]::new()
+          $other = [System.Collections.Generic.List[string]]::new()
+
+          $maxCommits = 30
+          $shownCount = 0
+          foreach ($line in $rawCommits) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line.Split([char[]]@([char]0x1F), 2)
+            if ($parts.Count -lt 2) { continue }
+            $sha = $parts[0].Trim()
+            $subject = $parts[1].Trim()
+            if ($shownCount -ge $maxCommits) { break }
+            $shownCount++
+
+            if ($subject -match '^(?<type>[a-zA-Z]+)(?:\((?<scope>[^)]+)\))?(?<breaking>!)?:\s*(?<desc>.+)$') {
+              $type = $Matches['type'].ToLowerInvariant()
+              $scope = $Matches['scope']
+              $breaking = if ($Matches['breaking']) { '**BREAKING:** ' } else { '' }
+              $desc = $Matches['desc'].Trim()
+              $prefix = if ($scope) { "**${scope}:** " } else { '' }
+              $entry = "- ${breaking}${prefix}${desc} (``${sha}``)"
+
+              switch ($type) {
+                'feat' { $features.Add($entry) }
+                'fix'  { $fixes.Add($entry) }
+                { $_ -in @('refactor', 'perf', 'style', 'ui') } { $improvements.Add($entry) }
+                { $_ -in @('test', 'ci', 'build', 'chore', 'docs') } { $maintenance.Add($entry) }
+                default { $other.Add($entry) }
+              }
+            } else {
+              $other.Add("- ${subject} (``${sha}``)")
+            }
+          }
+
+          $notes = [System.Collections.Generic.List[string]]::new()
+          $sections = @(
+            @{ Title = 'Features'; Items = $features },
+            @{ Title = 'Fixes'; Items = $fixes },
+            @{ Title = 'Improvements'; Items = $improvements },
+            @{ Title = 'Tests & Maintenance'; Items = $maintenance },
+            @{ Title = 'Other Changes'; Items = $other }
+          )
+
+          foreach ($sec in $sections) {
+            if ($sec.Items.Count -gt 0) {
+              if ($notes.Count -gt 0) { $notes.Add('') }
+              $notes.Add("### $($sec.Title)")
+              foreach ($item in $sec.Items) {
+                $notes.Add($item)
+              }
+            }
+          }
+
+          $totalCommits = ($rawCommits | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+          if ($totalCommits -gt $maxCommits) {
+            $notes.Add('')
+            $notes.Add("_...and $($totalCommits - $maxCommits) more commits._")
+          }
+
+          if ($notes.Count -eq 0) {
+            $headSha = (git rev-parse --short HEAD).Trim()
+            $notes.Add("- Release build from commit ``$headSha``.")
+          }
+
+          if ($prevTag -ne '' -and $env:GITHUB_REPOSITORY) {
+            $notes.Add('')
+            $notes.Add("**Full Changelog**: https://github.com/$($env:GITHUB_REPOSITORY)/compare/$prevTag...$nextVersion")
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) 'dist/release-notes.md'),
+            ($notes -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          Write-Host "Next version: $nextVersion (previous tag: $prevTag)"
+          Write-Host '--- Release Notes ---'
+          Get-Content -Path 'dist/release-notes.md'
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$nextVersion"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "prev_tag=$prevTag"
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -28,12 +242,13 @@ jobs:
 
       - name: Publish release archives
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
 
-          $tag = $env:GITHUB_REF_NAME
-          $version = $tag.TrimStart('v', 'V')
+          $version = $env:RELEASE_VERSION
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
@@ -53,8 +268,8 @@ jobs:
             -p:Version=$version `
             -o publish/framework-dependent
 
-          $standaloneZip = "dist/Switcher-$tag-win-x64-standalone.zip"
-          $fxZip = "dist/Switcher-$tag-win-x64-framework-dependent.zip"
+          $standaloneZip = "dist/Switcher-$version-win-x64-standalone.zip"
+          $fxZip = "dist/Switcher-$version-win-x64-framework-dependent.zip"
 
           Compress-Archive -Path publish/standalone/* -DestinationPath $standaloneZip -Force
           Compress-Archive -Path publish/framework-dependent/* -DestinationPath $fxZip -Force
@@ -68,20 +283,19 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
 
-          $tag = $env:GITHUB_REF_NAME
+          $version = $env:RELEASE_VERSION
           $ghArgs = @(
-            'release', 'create', $tag,
-            "dist/Switcher-$tag-win-x64-standalone.zip",
-            "dist/Switcher-$tag-win-x64-framework-dependent.zip",
+            'release', 'create', $version,
+            "dist/Switcher-$version-win-x64-standalone.zip",
+            "dist/Switcher-$version-win-x64-framework-dependent.zip",
             'dist/checksums.txt',
-            '--title', "Switcher $tag",
-            '--generate-notes'
+            '--target', $env:GITHUB_SHA,
+            '--title', "Switcher $version",
+            '--notes-file', 'dist/release-notes.md'
           )
-          if ($tag -match '-') {
-            $ghArgs += '--prerelease'
-          }
           gh @ghArgs
