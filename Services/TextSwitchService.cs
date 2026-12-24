@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -30,6 +29,7 @@ namespace Switcher.Services {
 	internal interface ITextSwitchPlatform {
 		bool IsCurrentProcessElevated { get; }
 		int ModifierReleaseTimeoutMs { get; }
+		long CurrentTimestampMs { get; }
 		bool IsModifierPressed();
 		IntPtr GetForegroundWindow();
 		IntPtr GetFocusedOrForegroundWindow(out uint threadId);
@@ -172,7 +172,7 @@ namespace Switcher.Services {
 
 				await SetClipboardTextWithRetryAsync(convertedText);
 
-				var pasteSw = Stopwatch.StartNew();
+				long pasteStartMs = _platform.CurrentTimestampMs;
 				_platform.SendCtrlV();
 
 				await _platform.DelayAsync(60);
@@ -181,7 +181,7 @@ namespace Switcher.Services {
 				if (changeLanguage && (targetHkl != IntPtr.Zero || targetLangId != 0))
 					ChangeKeyboardLayout(activeWindow, targetLangId, targetHkl);
 
-				int remainingDelay = Math.Clamp(pasteRestoreDelayMs, 50, 3000) - (int)pasteSw.ElapsedMilliseconds;
+				int remainingDelay = Math.Clamp(pasteRestoreDelayMs, 50, 3000) - (int)(_platform.CurrentTimestampMs - pasteStartMs);
 				if (remainingDelay > 0)
 					await _platform.DelayAsync(remainingDelay);
 
@@ -366,6 +366,7 @@ namespace Switcher.Services {
 
 			public bool IsCurrentProcessElevated => CurrentProcessElevated;
 			public int ModifierReleaseTimeoutMs => 2000;
+			public long CurrentTimestampMs => Environment.TickCount64;
 
 			public bool IsModifierPressed() {
 				return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||

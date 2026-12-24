@@ -1420,6 +1420,37 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void Constructor_YamlFileWithLoadSystemLayoutsEnabled_CompilesYamlAndOverlaysSystemLayouts() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string yamlPath = temp.WriteFile("layouts.yaml", """
+				layouts:
+				  - name: english
+				    displayCode: EN
+				    isBase: true
+				    langIds: [0x0409]
+				""");
+			var frenchHkl = new IntPtr(0x040C040C);
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(frenchHkl, FakeSystemLayoutProvider.CreateAsciiIdentityMap(('q', 'a'), ('a', 'q')));
+
+			// When
+			var converter = new LayoutConverterService(
+				loadSystemLayouts: true,
+				customPath: yamlPath,
+				appDataPath: temp.GetPath("unused_appdata.yaml"),
+				localPath: temp.GetPath("unused_local.yaml"),
+				systemLayoutProvider: provider
+			);
+
+			// Then
+			Assert.Empty(converter.LoadWarnings);
+			Assert.Contains("english", converter.AvailableLayouts);
+			Assert.Contains("french", converter.AvailableLayouts);
+			Assert.Equal("french", converter.GetLayoutNameByHkl(frenchHkl));
+		}
+
+		[Fact]
 		public void Constructor_ShippedLayoutsYaml_LoadsAllDefaultLayoutsWithoutWarnings() {
 			// Given
 			string yamlPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layouts.yaml");

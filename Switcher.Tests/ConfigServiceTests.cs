@@ -454,20 +454,21 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void Save_RelativePathInsideTempDirectory_SavesAndCleansUpTempFile() {
-			// Given: relative path resolves inside TempDirectoryScope so build output directory is never touched
+		public void Save_RelativeFileNameWithTempBaseDirectory_SavesInsideTempAndRemovesTempFile() {
+			// Given: purely relative filename resolved against TempDirectoryScope works regardless of drive layout
 			using var temp = new TempDirectoryScope();
-			string absoluteTarget = temp.GetPath("rel_config.yaml");
-			string relativeTarget = Path.GetRelativePath(Environment.CurrentDirectory, absoluteTarget);
+			const string relativeFileName = "rel_config.yaml";
+			string expectedAbsolutePath = temp.GetPath(relativeFileName);
 			var config = new AppConfig { CopyTimeoutMs = 700 };
 
 			// When
-			bool actualSaved = ConfigService.Save(config, relativeTarget);
+			bool actualSaved = ConfigService.Save(config, relativeFileName, temp.RootPath);
 
 			// Then
+			Assert.False(Path.IsPathRooted(relativeFileName));
 			Assert.True(actualSaved);
-			Assert.True(File.Exists(absoluteTarget));
-			Assert.False(File.Exists(absoluteTarget + ".tmp"));
+			Assert.True(File.Exists(expectedAbsolutePath));
+			Assert.False(File.Exists(expectedAbsolutePath + ".tmp"));
 		}
 
 		[Fact]

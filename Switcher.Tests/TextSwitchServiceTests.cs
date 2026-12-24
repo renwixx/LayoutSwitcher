@@ -432,10 +432,11 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_PasteRestoreDelayAboveUpperBound_ClampsRemainingDelayToAtMost3000Ms() {
-			// Given: pasteRestoreDelayMs = 99999 should clamp to 3000 ms
+		public async Task SwitchToSpecificLayoutAsync_PasteRestoreDelayAboveUpperBound_ClampsRemainingDelayTo3000Ms() {
+			// Given: fixed platform clock (0 ms elapsed) isolates clamping of pasteRestoreDelayMs = 99999 -> 3000 ms
 			var (service, platform) = CreateService();
 			platform.CopiedTextOnCtrlC = "ghbdtn";
+			platform.CurrentTimestampMs = 1000;
 
 			// When
 			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync(
@@ -447,8 +448,52 @@ namespace Switcher.Tests {
 
 			// Then
 			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
-			int actualFinalPasteDelay = platform.RecordedDelays[^1];
-			Assert.InRange(actualFinalPasteDelay, 2500, 3000);
+			Assert.Equal(3000, platform.RecordedDelays[^1]);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_PasteRestoreDelayBelowLowerBound_ClampsRemainingDelayTo50Ms() {
+			// Given: fixed platform clock (0 ms elapsed) isolates clamping of pasteRestoreDelayMs = 10 -> 50 ms
+			var (service, platform) = CreateService();
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+			platform.CurrentTimestampMs = 1000;
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync(
+				"russian",
+				false,
+				["english", "russian"],
+				pasteRestoreDelayMs: 10
+			);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal(50, platform.RecordedDelays[^1]);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_PasteElapsedExceedsRestoreDelay_SkipsExtraFinalDelay() {
+			// Given: clock advances by 200 ms during the 60 ms post-paste wait, exceeding pasteRestoreDelayMs = 100
+			var (service, platform) = CreateService();
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+			platform.CurrentTimestampMs = 1000;
+			platform.DelayHandler = (ms, _) => {
+				if (ms == 60)
+					platform.CurrentTimestampMs += 200;
+				return Task.CompletedTask;
+			};
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync(
+				"russian",
+				false,
+				["english", "russian"],
+				pasteRestoreDelayMs: 100
+			);
+
+			// Then: last delay recorded is the 60 ms post-paste delay (no extra remainingDelay call)
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal(60, platform.RecordedDelays[^1]);
 		}
 
 		[Fact]

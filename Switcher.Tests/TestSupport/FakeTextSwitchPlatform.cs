@@ -4,6 +4,7 @@ namespace Switcher.Tests.TestSupport {
 	internal sealed class FakeTextSwitchPlatform : ITextSwitchPlatform {
 		public bool IsCurrentProcessElevated { get; set; }
 		public int ModifierReleaseTimeoutMs { get; set; } = 30;
+		public long CurrentTimestampMs { get; set; } = 1000;
 		public Func<bool> ModifierPressedHandler { get; set; } = () => false;
 		public IntPtr ForegroundWindow { get; set; } = new(0x1001);
 		public IntPtr FocusedWindow { get; set; } = new(0x1001);
