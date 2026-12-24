@@ -255,6 +255,7 @@ jobs:
           dotnet publish Switcher.csproj -c Release -r win-x64 `
             --self-contained true `
             -p:PublishSingleFile=true `
+            -p:EnableCompressionInSingleFile=true `
             -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:DebugType=none `
             -p:DebugSymbols=false `
@@ -263,24 +264,29 @@ jobs:
 
           dotnet publish Switcher.csproj -c Release -r win-x64 `
             --self-contained false `
+            -p:PublishSingleFile=true `
             -p:DebugType=none `
             -p:DebugSymbols=false `
             -p:Version=$version `
             -o publish/framework-dependent
 
           # Portable archives include the 'portable' marker so config/layouts/logs stay next to Switcher.exe.
-          New-Item -ItemType Directory -Force -Path publish/portable | Out-Null
-          Copy-Item -Path publish/standalone/* -Destination publish/portable -Force
-          New-Item -ItemType File -Force -Path publish/portable/portable | Out-Null
-          New-Item -ItemType File -Force -Path publish/framework-dependent/portable | Out-Null
+          New-Item -ItemType Directory -Force -Path publish/portable-slim | Out-Null
+          Copy-Item -Path publish/framework-dependent/* -Destination publish/portable-slim -Force
+          New-Item -ItemType File -Force -Path publish/portable-slim/portable | Out-Null
 
-          $portableZip = "dist/Switcher-$version-win-x64-portable.zip"
-          $fxZip = "dist/Switcher-$version-win-x64-framework-dependent.zip"
+          New-Item -ItemType Directory -Force -Path publish/portable-standalone | Out-Null
+          Copy-Item -Path publish/standalone/* -Destination publish/portable-standalone -Force
+          New-Item -ItemType File -Force -Path publish/portable-standalone/portable | Out-Null
 
-          Compress-Archive -Path publish/portable/* -DestinationPath $portableZip -Force
-          Compress-Archive -Path publish/framework-dependent/* -DestinationPath $fxZip -Force
+          $portableSlimZip = "dist/Switcher-$version-win-x64-portable.zip"
+          $portableStandaloneZip = "dist/Switcher-$version-win-x64-portable-standalone.zip"
+          $setupExe = "dist/Switcher-$version-Setup-win-x64.exe"
 
-          # Build Windows installer (Inno Setup) from the standalone build without the portable marker.
+          Compress-Archive -Path publish/portable-slim/* -DestinationPath $portableSlimZip -CompressionLevel Optimal -Force
+          Compress-Archive -Path publish/portable-standalone/* -DestinationPath $portableStandaloneZip -CompressionLevel Optimal -Force
+
+          # Build Windows installer (Inno Setup) from the slim framework-dependent build without the portable marker.
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
@@ -293,9 +299,40 @@ jobs:
 
           & $iscc `
             "/DMyAppVersion=$version" `
-            "/DSourceDir=$(Resolve-Path publish/standalone)" `
+            "/DSourceDir=$(Resolve-Path publish/framework-dependent)" `
             "/DOutputDir=$(Resolve-Path dist)" `
             "installer/Switcher.iss"
+
+          function Format-FileSize([long]$bytes) {
+            $ci = [System.Globalization.CultureInfo]::InvariantCulture
+            if ($bytes -ge 1MB) { return [string]::Format($ci, '{0:0.0} MB', ($bytes / 1MB)) }
+            return [string]::Format($ci, '{0:0} KB', ($bytes / 1KB))
+          }
+
+          $setupSize = Format-FileSize (Get-Item $setupExe).Length
+          $slimSize = Format-FileSize (Get-Item $portableSlimZip).Length
+          $standaloneSize = Format-FileSize (Get-Item $portableStandaloneZip).Length
+
+          $downloadsLines = @(
+            '',
+            '### Downloads / Какую версию скачать',
+            '',
+            '| File | Type | .NET 10 Desktop Runtime | Size | Best for |',
+            '| --- | --- | --- | ---: | --- |',
+            "| ``Switcher-$version-Setup-win-x64.exe`` | Installer (``Program Files``) | Required (checked by setup) | $setupSize | Recommended for regular use / Установка в систему |",
+            "| ``Switcher-$version-win-x64-portable.zip`` | Portable (slim) | Required | $slimSize | Portable on PCs with .NET 10 / Портативная (если .NET 10 установлен) |",
+            "| ``Switcher-$version-win-x64-portable-standalone.zip`` | Portable (all-in-one) | **Included (not required)** | $standaloneSize | Works on any Windows x64 PC / Автономная (без установки .NET) |",
+            '',
+            '> Portable builds keep `config.yaml`, `layouts.yaml`, and `log.txt` next to `Switcher.exe` (via the `portable` marker file).',
+            '> Download [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) if using Setup or slim Portable.'
+          )
+
+          $existingNotes = [System.IO.File]::ReadAllText((Join-Path (Get-Location) 'dist/release-notes.md'), [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) 'dist/release-notes.md'),
+            $existingNotes.TrimEnd() + "`n" + ($downloadsLines -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
 
           Get-ChildItem dist/* | Where-Object { $_.Extension -in @('.zip', '.exe') } | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -316,7 +353,7 @@ jobs:
             'release', 'create', $version,
             "dist/Switcher-$version-Setup-win-x64.exe",
             "dist/Switcher-$version-win-x64-portable.zip",
-            "dist/Switcher-$version-win-x64-framework-dependent.zip",
+            "dist/Switcher-$version-win-x64-portable-standalone.zip",
             'dist/checksums.txt',
             '--target', $env:GITHUB_SHA,
             '--title', "Switcher $version",

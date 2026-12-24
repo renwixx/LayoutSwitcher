@@ -3,13 +3,17 @@ using Switcher.Models;
 using Switcher.Services;
 using Switcher.UI;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Reflection;
+using System.Runtime;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using static Switcher.UI.Loc;
 using static Switcher.UI.UiControls;
 
@@ -27,7 +31,8 @@ namespace Switcher {
 		private static readonly Lazy<BitmapImage> ActiveIconImage = new(() => LoadIcon("pack://application:,,,/ico/icon.ico"));
 		private static readonly Lazy<BitmapImage> PausedIconImage = new(() => LoadIcon("pack://application:,,,/ico/icon-paused.ico"));
 
-		private readonly ScrollViewer _scroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+		private ScrollViewer? _scroll;
+		private int _scrollThemeRevision = -1;
 		private readonly string _versionText;
 
 		private KeyboardHookService? _keyboardHook;
@@ -141,7 +146,6 @@ namespace Switcher {
 			_statusTone = BadgeTone.Success;
 
 			RebuildTrayContextMenu();
-			RebuildUi();
 
 			if (!_keyboardHook.IsHookInstalled)
 				HandleHookInstallFailed(0);
@@ -150,6 +154,8 @@ namespace Switcher {
 				_page = SettingsPage.Hotkeys;
 				RebuildUi();
 				Show();
+			} else {
+				_ = Dispatcher.InvokeAsync(TrimProcessMemory, DispatcherPriority.ApplicationIdle);
 			}
 
 			if (configWarning != null)
@@ -172,7 +178,10 @@ namespace Switcher {
 			Foreground = Theme.Text;
 			FontFamily = Theme.UiFont;
 			Title = T("Switcher — Settings", "Switcher — Настройки");
-			_scroll.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = CreateThinScrollBarStyle();
+			if (_scroll != null && _scrollThemeRevision != Theme.Revision) {
+				_scroll.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = CreateThinScrollBarStyle();
+				_scrollThemeRevision = Theme.Revision;
+			}
 			Theme.ApplyTitleBar(this);
 		}
 
@@ -382,7 +391,7 @@ namespace Switcher {
 				_runningApps = EnumerateOpenWindowApps();
 
 			RebuildUi();
-			_scroll.ScrollToTop();
+			_scroll?.ScrollToTop();
 		}
 
 		private void CloseModal() {
@@ -466,9 +475,18 @@ namespace Switcher {
 
 		private void RebuildUi() {
 			_deferredRebuildGeneration++;
-			double offset = _scroll.VerticalOffset;
+			double offset = _scroll?.VerticalOffset ?? 0;
 			_wheelPreviewHost = null;
 			_languageRowsPanel = null;
+
+			if (_scroll == null) {
+				_scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+				_scrollThemeRevision = -1;
+			}
+			if (_scrollThemeRevision != Theme.Revision) {
+				_scroll.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = CreateThinScrollBarStyle();
+				_scrollThemeRevision = Theme.Revision;
+			}
 
 			var grid = new Grid();
 			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(224) });
@@ -688,8 +706,54 @@ namespace Switcher {
 		private void Window_Closing(object? sender, CancelEventArgs e) {
 			if (!_isExiting) {
 				e.Cancel = true;
-				CancelActiveCapture();
-				Hide();
+				HideAndReleaseUi();
+			}
+		}
+
+		private void HideAndReleaseUi() {
+			CancelActiveCapture(rebuild: false);
+			_deferredRebuildGeneration++;
+			if (ModalHost.Content != null)
+				SaveConfigWithNotice();
+
+			Hide();
+			ReleaseSettingsUi();
+			_ = Dispatcher.InvokeAsync(TrimProcessMemory, DispatcherPriority.ApplicationIdle);
+		}
+
+		private void ReleaseSettingsUi() {
+			ModalHost.Content = null;
+			RootHost.Content = null;
+			if (_scroll != null) {
+				_scroll.Content = null;
+				_scroll = null;
+				_scrollThemeRevision = -1;
+			}
+			_wheelPreviewHost = null;
+			_languageRowsPanel = null;
+			_pendingLanguageRowY = null;
+			_animatedLanguageName = null;
+			_sidebarStatusText = null;
+			_sidebarStatusDot = null;
+			_sidebarStatusRow = null;
+			_runningApps.Clear();
+		}
+
+		[DllImport("kernel32.dll", SetLastError = true)]
+		private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
+		private static void TrimProcessMemory() {
+			GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+			GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+			GC.WaitForPendingFinalizers();
+			GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+			GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+			// Return unused cold pages (startup/WPF software buffers) back to the OS while hidden in tray.
+			try {
+				using var proc = Process.GetCurrentProcess();
+				SetProcessWorkingSetSize(proc.Handle, new IntPtr(-1), new IntPtr(-1));
+			} catch (Exception) {
 			}
 		}
 
@@ -697,7 +761,7 @@ namespace Switcher {
 			CancelActiveCapture();
 		}
 
-		private void CancelActiveCapture() {
+		private void CancelActiveCapture(bool rebuild = true) {
 			if (!_isCapturingMain && !_isCapturingNav)
 				return;
 
@@ -705,7 +769,7 @@ namespace Switcher {
 			_isCapturingNav = false;
 			_capturePreviewText = null;
 			_keyboardHook?.StopCapturing();
-			if (IsVisible)
+			if (rebuild && IsVisible)
 				RebuildUi();
 		}
 
@@ -1309,7 +1373,7 @@ namespace Switcher {
 
 		private void MyNotifyIcon_TrayMouseDoubleClick(object sender, RoutedEventArgs e) {
 			if (IsVisible)
-				Hide();
+				HideAndReleaseUi();
 			else
 				ShowAndActivate();
 		}
