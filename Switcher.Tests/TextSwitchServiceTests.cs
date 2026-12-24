@@ -1,6 +1,8 @@
 using Switcher.Models;
 using Switcher.Services;
 using Switcher.Tests.TestSupport;
+using System.IO;
+using System.Windows;
 using Xunit;
 
 namespace Switcher.Tests {
@@ -300,7 +302,7 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_ClipboardHasNoTextAfterCopy_ReturnsNoSelectionAndRestoresClipboard() {
+		public async Task SwitchToSpecificLayoutAsync_ClipboardHasNoTextAfterCopy_RetriesFiveTimesReturnsNoSelectionAndRestoresClipboard() {
 			// Given
 			var (service, platform) = CreateService();
 			platform.CopiedTextOnCtrlC = "";
@@ -311,8 +313,122 @@ namespace Switcher.Tests {
 
 			// Then
 			Assert.Equal(SwitchOutcome.NoSelection, actualOutcome);
+			Assert.Equal(5, platform.ContainsTextAttempts);
 			Assert.Equal(0, platform.CtrlVCount);
 			Assert.Equal("KEEP_ME", platform.LastRestoredBackup);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_UiaConfirmsHasSelection_ProceedsAndSwitches() {
+			// Given
+			var (service, platform) = CreateService();
+			platform.UiaSelection = UiaSelectionState.HasSelection;
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal("привет", platform.LastWrittenClipboardText);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_ExceptionThrownBeforeClipboardTouched_ReturnsFailedSkipsRestoreAndReleasesLock() {
+			// Given: UIA check throws before clipboard backup/clear
+			var (service, platform) = CreateService();
+			platform.CheckSelectionException = new InvalidOperationException("UIA COM crash");
+			platform.InitialClipboardBackup = "UNTOUCHED";
+
+			// When
+			SwitchOutcome actualFirstOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+			int actualRestoreAttemptsAfterFailure = platform.RestoreAttempts;
+
+			platform.CheckSelectionException = null;
+			SwitchOutcome actualSecondOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Failed, actualFirstOutcome);
+			Assert.Equal(0, actualRestoreAttemptsAfterFailure);
+			Assert.Equal(SwitchOutcome.Switched, actualSecondOutcome);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_WindowLayoutResolvesAmbiguousText_PassesCurrentLayoutToConverter() {
+			// Given: active window is German (0x0407); "zpsr" converts from German -> "нзык" (English would yield "язык")
+			var (service, platform) = CreateService();
+			platform.CurrentThreadKeyboardLayout = new IntPtr(0x04070407);
+			platform.CopiedTextOnCtrlC = "zpsr";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync(
+				"russian",
+				false,
+				["english", "german", "russian"]
+			);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal("нзык", platform.LastWrittenClipboardText);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_DynamicTargetHklPresent_PostsDynamicHklDirectly() {
+			// Given: dynamic layout has exact HKL bound while InstalledHkls is empty (proving targetHkl was used directly)
+			var customHkl = new IntPtr(0xF0990409);
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(customHkl, FakeSystemLayoutProvider.CreateAsciiIdentityMap(('a', 'ж')));
+			var converter = new LayoutConverterService(
+				[
+					new() { Name = "english", IsBase = true, LangIds = [0x0409] },
+					new() { Name = "russian", LangIds = [0x0419], BaseChars = "a", TargetChars = "ф" }
+				],
+				provider
+			);
+			var (service, platform) = CreateService(converter);
+			platform.CopiedTextOnCtrlC = "ф";
+			platform.InstalledHkls = [];
+			platform.FocusedWindow = platform.ForegroundWindow;
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("english", changeLanguage: true, ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			var posted = Assert.Single(platform.PostedLangRequests);
+			Assert.Equal(customHkl, posted.Hkl);
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_DelayedClipboardSequenceChange_PollsMultipleTicksAndStabilizes() {
+			// Given: sequence updates on poll #3 after SendCtrlC
+			var (service, platform) = CreateService();
+			platform.DelayClipboardChangeByPolls = 2;
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+
+			// Then: 1 initial read + 3 poll reads = 4 reads; WaitForClipboardChangeAsync adds 3 poll delays + 10ms settle delay = 4 delays of 10ms
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal(4, platform.ClipboardSequenceReads);
+			Assert.Equal(4, platform.RecordedDelays.Count(d => d == 10));
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_ContainsTextThrowsThenReturnsFalseThenTrue_RetriesAndSwitches() {
+			// Given: attempt 1 throws, attempt 2 returns false, attempt 3 returns true
+			var (service, platform) = CreateService();
+			platform.ContainsTextFailCount = 1;
+			platform.ContainsTextFalseCount = 1;
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal(3, platform.ContainsTextAttempts);
 		}
 
 		[Fact]
@@ -402,8 +518,8 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_ClipboardStaysLockedPastUnlockTimeout_StillCompletesSwitch() {
-			// Given: GetOpenClipboardWindow always reports locked (> 120 ms / 10 ms = 12 polls)
+		public async Task SwitchToSpecificLayoutAsync_ClipboardStaysLockedPastUnlockTimeout_CapsPollsAndCompletesSwitch() {
+			// Given: GetOpenClipboardWindow always reports locked -> 12 polls (120 ms) post-paste + 10 polls (100 ms) pre-restore = 22 polls
 			var (service, platform) = CreateService();
 			for (int i = 0; i < 30; i++)
 				platform.OpenClipboardWindowSequence.Enqueue(new IntPtr(0xBEEF));
@@ -412,8 +528,10 @@ namespace Switcher.Tests {
 			// When
 			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
 
-			// Then
+			// Then: exactly 22 unlock polls consumed out of 30 (8 remaining), plus 2 copy delays of 10 ms = 24 total 10 ms delays
 			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal(8, platform.OpenClipboardWindowSequence.Count);
+			Assert.Equal(24, platform.RecordedDelays.Count(d => d == 10));
 		}
 
 		[Fact]
@@ -429,6 +547,46 @@ namespace Switcher.Tests {
 			// Then
 			Assert.Equal(SwitchOutcome.CopyTimeout, actualOutcome);
 			Assert.Equal(10, platform.RecordedDelays.Count(d => d == 10));
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_CopyTimeoutAboveUpperBound_ClampsPollingTo5000Ms() {
+			// Given: copyTimeoutMs = 99999 should clamp to 5000 ms (500 ticks of 10 ms)
+			var (service, platform) = CreateService();
+			platform.IncrementClipboardSequenceOnCtrlC = false;
+			platform.InitialClipboardBackup = null;
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, copyTimeoutMs: 99999);
+
+			// Then
+			Assert.Equal(SwitchOutcome.CopyTimeout, actualOutcome);
+			Assert.Equal(500, platform.RecordedDelays.Count(d => d == 10));
+		}
+
+		[Fact]
+		public async Task SwitchToSpecificLayoutAsync_PasteElapsedPartiallyConsumed_WaitsExactRemainingDelay() {
+			// Given: pasteRestoreDelayMs = 200 and 60 ms elapsed during post-paste delay -> remaining = 140 ms
+			var (service, platform) = CreateService();
+			platform.CopiedTextOnCtrlC = "ghbdtn";
+			platform.CurrentTimestampMs = 1000;
+			platform.DelayHandler = (ms, _) => {
+				if (ms == 60)
+					platform.CurrentTimestampMs += 60;
+				return Task.CompletedTask;
+			};
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync(
+				"russian",
+				false,
+				["english", "russian"],
+				pasteRestoreDelayMs: 200
+			);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal(140, platform.RecordedDelays[^1]);
 		}
 
 		[Fact]
@@ -534,6 +692,7 @@ namespace Switcher.Tests {
 			Assert.Equal(3, platform.GetTextAttempts);
 			Assert.Equal(3, platform.SetTextAttempts);
 			Assert.Equal(3, platform.RestoreAttempts);
+			Assert.Empty(platform.OpenClipboardWindowSequence);
 		}
 
 		[Fact]
@@ -601,6 +760,15 @@ namespace Switcher.Tests {
 		public void IsProcessExcluded_NullList_ReturnsFalse() {
 			// When
 			bool actualExcluded = TextSwitchService.IsProcessExcluded("cmd", null);
+
+			// Then
+			Assert.False(actualExcluded);
+		}
+
+		[Fact]
+		public void IsProcessExcluded_ProcessNotInNonEmptyList_ReturnsFalse() {
+			// When
+			bool actualExcluded = TextSwitchService.IsProcessExcluded("notepad", ["cmd", "powershell", "wt"]);
 
 			// Then
 			Assert.False(actualExcluded);
@@ -686,6 +854,21 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void ChangeKeyboardLayout_FocusedWindowIsZero_PostsOnlyToTargetWindow() {
+			// Given
+			var (service, platform) = CreateService();
+			var targetWindow = new IntPtr(0x1001);
+			platform.FocusedWindow = IntPtr.Zero;
+
+			// When
+			service.ChangeKeyboardLayout(targetWindow, 0x0419, new IntPtr(0x04190419));
+
+			// Then
+			var posted = Assert.Single(platform.PostedLangRequests);
+			Assert.Equal(targetWindow, posted.Hwnd);
+		}
+
+		[Fact]
 		public void ChangeKeyboardLayout_NoPreferredHklAndUnresolvedLangId_PostsNothing() {
 			// Given
 			var (service, platform) = CreateService();
@@ -696,6 +879,84 @@ namespace Switcher.Tests {
 
 			// Then
 			Assert.Empty(platform.PostedLangRequests);
+		}
+
+		#endregion
+
+		#region Clipboard Backup Cloning
+
+		[Fact]
+		public void CloneDataObjectForBackup_NullOrEmptyFormats_ReturnsNull() {
+			// Given
+			var emptyData = new StubDataObject([]);
+
+			// When
+			DataObject? actualFromNull = TextSwitchService.CloneDataObjectForBackup(null);
+			DataObject? actualFromEmpty = TextSwitchService.CloneDataObjectForBackup(emptyData);
+
+			// Then
+			Assert.Null(actualFromNull);
+			Assert.Null(actualFromEmpty);
+		}
+
+		[Fact]
+		public void CloneDataObjectForBackup_OnlyUnreadableAndMetaFormats_ReturnsNull() {
+			// Given
+			var data = new StubDataObject(
+				["ExcludeClipboardContentFromMonitorProcessing", "Embed Source"],
+				format => throw new InvalidOperationException($"Cannot read {format}")
+			);
+
+			// When
+			DataObject? actualBackup = TextSwitchService.CloneDataObjectForBackup(data);
+
+			// Then
+			Assert.Null(actualBackup);
+		}
+
+		[Fact]
+		public void CloneDataObjectForBackup_ValidAndUnreadableAndMetaFormats_ClonesReadableAndAttachesDwordExclusion() {
+			// Given
+			var source = new StubDataObject(
+				["UnicodeText", "Embed Source", "CanIncludeInClipboardHistory"],
+				format => format switch {
+					"UnicodeText" => "saved clipboard text",
+					"Embed Source" => throw new InvalidOperationException("Unreadable OLE"),
+					_ => 1
+				}
+			);
+
+			// When
+			DataObject? actualBackup = TextSwitchService.CloneDataObjectForBackup(source);
+
+			// Then
+			Assert.NotNull(actualBackup);
+			Assert.Equal("saved clipboard text", actualBackup.GetData("UnicodeText", false));
+			Assert.Null(actualBackup.GetData("Embed Source", false));
+
+			var excludeStream = Assert.IsType<MemoryStream>(actualBackup.GetData("ExcludeClipboardContentFromMonitorProcessing", false));
+			Assert.Equal([1, 0, 0, 0], excludeStream.ToArray());
+
+			var historyStream = Assert.IsType<MemoryStream>(actualBackup.GetData("CanIncludeInClipboardHistory", false));
+			Assert.Equal([0, 0, 0, 0], historyStream.ToArray());
+
+			var cloudStream = Assert.IsType<MemoryStream>(actualBackup.GetData("CanUploadToCloudClipboard", false));
+			Assert.Equal([0, 0, 0, 0], cloudStream.ToArray());
+		}
+
+		private sealed class StubDataObject(string[] formats, Func<string, object?>? getData = null) : IDataObject {
+			public string[] GetFormats() => formats;
+			public string[] GetFormats(bool autoConvert) => formats;
+			public object? GetData(string format) => getData?.Invoke(format);
+			public object? GetData(string format, bool autoConvert) => getData?.Invoke(format);
+			public object? GetData(Type format) => null;
+			public bool GetDataPresent(string format) => formats.Contains(format);
+			public bool GetDataPresent(string format, bool autoConvert) => formats.Contains(format);
+			public bool GetDataPresent(Type format) => false;
+			public void SetData(object data) { }
+			public void SetData(string format, object data) { }
+			public void SetData(Type format, object data) { }
+			public void SetData(string format, object data, bool autoConvert) { }
 		}
 
 		#endregion

@@ -80,6 +80,72 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void Write_ExistingLogBelowMaxBytes_DoesNotRotate() {
+			// Given
+			LogService.ScopedMaxLogBytes.Value = 10_000;
+			LogService.Info("Short line one");
+
+			// When
+			LogService.Info("Short line two");
+
+			// Then
+			Assert.False(File.Exists(_temp.GetPath("log.old.txt")));
+			string actualContent = File.ReadAllText(LogService.LogFilePath);
+			Assert.Contains("Short line one", actualContent);
+			Assert.Contains("Short line two", actualContent);
+		}
+
+		[Fact]
+		public void Write_ExistingLogExactlyEqualToMaxBytes_RotatesToLogOldTxt() {
+			// Given: write first entry, then set maxBytes to exact file length
+			LogService.Info("Exact boundary line");
+			long exactSize = new FileInfo(LogService.LogFilePath).Length;
+			LogService.ScopedMaxLogBytes.Value = exactSize;
+
+			// When
+			LogService.Info("Line after exact boundary");
+
+			// Then
+			string oldLogPath = _temp.GetPath("log.old.txt");
+			Assert.True(File.Exists(oldLogPath));
+			Assert.Contains("Exact boundary line", File.ReadAllText(oldLogPath));
+			Assert.Contains("Line after exact boundary", File.ReadAllText(LogService.LogFilePath));
+		}
+
+		[Fact]
+		public void Write_NestedNonExistentLogDirectory_CreatesDirectoryAndWritesFile() {
+			// Given
+			string nestedDir = Path.Combine(_temp.RootPath, "sub", "logs");
+			LogService.ScopedLogDirectory.Value = nestedDir;
+
+			// When
+			LogService.Info("Nested dir message");
+
+			// Then
+			Assert.True(Directory.Exists(nestedDir));
+			Assert.Contains("Nested dir message", File.ReadAllText(Path.Combine(nestedDir, "log.txt")));
+		}
+
+		[Fact]
+		public void ResolveLogDirectory_PriorityOrder_PrefersScopedThenDefaultThenAppDataSwitcher() {
+			// Given
+			string expectedAppDataDir = Path.Combine(
+				Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+				"Switcher"
+			);
+
+			// When
+			string actualScoped = LogService.ResolveLogDirectory(@"C:\Scoped", @"C:\Default");
+			string actualDefault = LogService.ResolveLogDirectory(null, @"C:\Default");
+			string actualFallback = LogService.ResolveLogDirectory(null, null);
+
+			// Then
+			Assert.Equal(@"C:\Scoped", actualScoped);
+			Assert.Equal(@"C:\Default", actualDefault);
+			Assert.Equal(expectedAppDataDir, actualFallback);
+		}
+
+		[Fact]
 		public void Write_SecondRotationWhenLogOldExists_OverwritesExistingLogOldTxt() {
 			// Given
 			LogService.ScopedMaxLogBytes.Value = 64;
@@ -98,7 +164,7 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public async Task Write_ConcurrentCallsFromMultipleThreads_PersistsAllEntriesWithoutLoss() {
+		public async Task Write_ConcurrentCallsFromMultipleThreads_PersistsEveryUniqueEntry() {
 			// Given
 			string scopedDir = _temp.RootPath;
 			Task[] writers = Enumerable.Range(0, 8)
@@ -112,11 +178,39 @@ namespace Switcher.Tests {
 			// When
 			await Task.WhenAll(writers);
 
-			// Then
+			// Then: verify every single one of the 80 unique markers was written cleanly
 			string[] actualLines = File.ReadAllLines(LogService.LogFilePath);
+			var actualMarkers = actualLines
+				.Select(line => line.Split("[INFO] ").Last())
+				.ToHashSet();
+			var expectedMarkers = Enumerable.Range(0, 8)
+				.SelectMany(w => Enumerable.Range(0, 10).Select(i => $"worker-{w}-msg-{i}"))
+				.ToHashSet();
+
 			Assert.Equal(80, actualLines.Length);
-			Assert.Contains(actualLines, l => l.Contains("worker-0-msg-0"));
-			Assert.Contains(actualLines, l => l.Contains("worker-7-msg-9"));
+			Assert.Equal(expectedMarkers, actualMarkers);
+		}
+
+		[Fact]
+		public async Task Write_ConcurrentCallsWithFrequentRotation_DoesNotThrowAndMaintainsValidFiles() {
+			// Given
+			string scopedDir = _temp.RootPath;
+			Task[] writers = Enumerable.Range(0, 8)
+				.Select(workerId => Task.Run(() => {
+					LogService.ScopedLogDirectory.Value = scopedDir;
+					LogService.ScopedMaxLogBytes.Value = 80;
+					for (int i = 0; i < 10; i++)
+						LogService.Info($"rot-worker-{workerId}-msg-{i}-padding-text");
+				}))
+				.ToArray();
+
+			// When
+			Exception? actualException = await Record.ExceptionAsync(() => Task.WhenAll(writers));
+
+			// Then
+			Assert.Null(actualException);
+			Assert.True(File.Exists(LogService.LogFilePath));
+			Assert.True(File.Exists(_temp.GetPath("log.old.txt")));
 		}
 
 		[Fact]

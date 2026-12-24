@@ -26,10 +26,14 @@ namespace Switcher.Tests.TestSupport {
 
 		public int BackupFailCount { get; set; }
 		public int ClearFailCount { get; set; }
+		public int ContainsTextFailCount { get; set; }
+		public int ContainsTextFalseCount { get; set; }
 		public int GetTextFailCount { get; set; }
 		public int SetTextFailCount { get; set; }
 		public int RestoreFailCount { get; set; }
+		public int DelayClipboardChangeByPolls { get; set; }
 
+		public Exception? CheckSelectionException { get; set; }
 		public Action? OnBeforeCtrlC { get; set; }
 		public Func<int, CancellationToken, Task>? DelayHandler { get; set; }
 
@@ -37,15 +41,19 @@ namespace Switcher.Tests.TestSupport {
 		public int CtrlVCount { get; private set; }
 		public int ClearCount { get; private set; }
 		public int BackupAttempts { get; private set; }
+		public int ContainsTextAttempts { get; private set; }
 		public int GetTextAttempts { get; private set; }
 		public int SetTextAttempts { get; private set; }
 		public int RestoreAttempts { get; private set; }
+		public int ClipboardSequenceReads { get; private set; }
 		public string? LastWrittenClipboardText { get; private set; }
 		public object? LastRestoredBackup { get; private set; }
 		public List<(IntPtr Hwnd, IntPtr Hkl)> PostedLangRequests { get; } = [];
 		public List<int> RecordedDelays { get; } = [];
 
 		private string? _clipboardText;
+		private int _remainingPollsBeforeChange;
+		private bool _pendingDelayedCopy;
 
 		public bool IsModifierPressed() => ModifierPressedHandler();
 
@@ -77,10 +85,25 @@ namespace Switcher.Tests.TestSupport {
 			return CaretAvailable;
 		}
 
-		public Task<UiaSelectionState> CheckSelectionViaUiaAsync(uint targetPid, int timeoutMs) =>
-			Task.FromResult(UiaSelection);
+		public Task<UiaSelectionState> CheckSelectionViaUiaAsync(uint targetPid, int timeoutMs) {
+			if (CheckSelectionException != null)
+				return Task.FromException<UiaSelectionState>(CheckSelectionException);
+			return Task.FromResult(UiaSelection);
+		}
 
-		public uint GetClipboardSequenceNumber() => ClipboardSequence;
+		public uint GetClipboardSequenceNumber() {
+			ClipboardSequenceReads++;
+			if (_pendingDelayedCopy) {
+				if (_remainingPollsBeforeChange > 0) {
+					_remainingPollsBeforeChange--;
+				} else {
+					_pendingDelayedCopy = false;
+					ClipboardSequence++;
+					_clipboardText = CopiedTextOnCtrlC;
+				}
+			}
+			return ClipboardSequence;
+		}
 
 		public IntPtr GetOpenClipboardWindow() =>
 			OpenClipboardWindowSequence.Count > 0 ? OpenClipboardWindowSequence.Dequeue() : IntPtr.Zero;
@@ -89,8 +112,13 @@ namespace Switcher.Tests.TestSupport {
 			OnBeforeCtrlC?.Invoke();
 			CtrlCCount++;
 			if (IncrementClipboardSequenceOnCtrlC) {
-				ClipboardSequence++;
-				_clipboardText = CopiedTextOnCtrlC;
+				if (DelayClipboardChangeByPolls > 0) {
+					_pendingDelayedCopy = true;
+					_remainingPollsBeforeChange = DelayClipboardChangeByPolls;
+				} else {
+					ClipboardSequence++;
+					_clipboardText = CopiedTextOnCtrlC;
+				}
 			}
 		}
 
@@ -103,7 +131,14 @@ namespace Switcher.Tests.TestSupport {
 			_clipboardText = null;
 		}
 
-		public bool ClipboardContainsText() => !string.IsNullOrEmpty(_clipboardText);
+		public bool ClipboardContainsText() {
+			ContainsTextAttempts++;
+			if (ContainsTextAttempts <= ContainsTextFailCount)
+				throw new InvalidOperationException("Clipboard locked on ContainsText");
+			if (ContainsTextAttempts <= ContainsTextFailCount + ContainsTextFalseCount)
+				return false;
+			return !string.IsNullOrEmpty(_clipboardText);
+		}
 
 		public string GetClipboardText() {
 			GetTextAttempts++;

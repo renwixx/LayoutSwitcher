@@ -160,6 +160,21 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void Load_UnreadableLockedConfigFile_ReturnsDefaultsAndWarning() {
+			// Given: exclusive FileShare.None lock blocks File.ReadAllText
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", "copyTimeoutMs: 900");
+			using var exclusiveLock = new FileStream(configPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, configPath);
+
+			// Then
+			Assert.NotNull(actualWarning);
+			Assert.Equal(600, actualConfig.CopyTimeoutMs);
+		}
+
+		[Fact]
 		public void Load_CorruptYamlLockedByOpenHandle_StillResetsToDefaultsWithWarning() {
 			// Given: open handle without FileShare.Delete blocks File.Move in BackupCorruptFile
 			using var temp = new TempDirectoryScope();
@@ -444,13 +459,54 @@ namespace Switcher.Tests {
 
 			// When
 			bool actualSaved = ConfigService.Save(config, configPath);
+			AppConfig actualReloaded = ConfigService.Load(configPath);
 
-			// Then
+			// Then: both in-memory config and persisted file contain normalized values
 			Assert.True(actualSaved);
 			Assert.Equal(5000, config.CopyTimeoutMs);
 			Assert.Equal(50, config.PasteRestoreDelayMs);
 			Assert.Equal(["english", "russian"], config.LayoutLoop);
 			Assert.Equal(["cmd"], config.ExcludedProcesses);
+			Assert.Equal(5000, actualReloaded.CopyTimeoutMs);
+			Assert.Equal(50, actualReloaded.PasteRestoreDelayMs);
+			Assert.Equal(["english", "russian"], actualReloaded.LayoutLoop);
+			Assert.Equal(["cmd"], actualReloaded.ExcludedProcesses);
+		}
+
+		[Fact]
+		public void Save_NullFilePath_WritesToDefaultAppDataPath() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string fakeAppDataPath = temp.GetPath(Path.Combine("appdata", "Switcher", "config.yaml"));
+			var config = new AppConfig { CopyTimeoutMs = 850 };
+
+			// When
+			bool actualSaved = ConfigService.Save(config, null, temp.RootPath, fakeAppDataPath);
+			AppConfig actualReloaded = ConfigService.Load(fakeAppDataPath);
+
+			// Then
+			Assert.True(actualSaved);
+			Assert.True(File.Exists(fakeAppDataPath));
+			Assert.Equal(850, actualReloaded.CopyTimeoutMs);
+		}
+
+		[Fact]
+		public void Save_OverwriteFailsOnLockedTarget_ReturnsFalseCleansUpTempAndPreservesOriginalFile() {
+			// Given: existing config locked with FileShare.None prevents atomic File.Move overwrite
+			using var temp = new TempDirectoryScope();
+			const string originalYaml = "copyTimeoutMs: 333";
+			string configPath = temp.WriteFile("config.yaml", originalYaml);
+			bool actualSaved;
+
+			using (var exclusiveLock = new FileStream(configPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
+				// When
+				actualSaved = ConfigService.Save(new AppConfig { CopyTimeoutMs = 999 }, configPath);
+			}
+
+			// Then
+			Assert.False(actualSaved);
+			Assert.False(File.Exists(configPath + ".tmp"));
+			Assert.Equal(originalYaml, File.ReadAllText(configPath));
 		}
 
 		[Fact]

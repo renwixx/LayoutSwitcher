@@ -1,4 +1,5 @@
 using Switcher.Models;
+using Switcher.Services;
 using Xunit;
 
 namespace Switcher.Tests {
@@ -92,6 +93,72 @@ namespace Switcher.Tests {
 			Assert.Equal("v1.0.0", actualVersion);
 		}
 
+		[Theory]
+		[InlineData(SwitchOutcome.Switched, "Switched")]
+		[InlineData(SwitchOutcome.NoSelection, "No text selected")]
+		[InlineData(SwitchOutcome.CopyTimeout, "Copy timed out")]
+		[InlineData(SwitchOutcome.NoChange, "Already in target layout")]
+		[InlineData(SwitchOutcome.ExcludedProcess, "Skipped (excluded app)")]
+		[InlineData(SwitchOutcome.ElevatedWindow, "Skipped (admin window)")]
+		[InlineData(SwitchOutcome.ModifiersTimeout, "Aborted (keys held)")]
+		[InlineData(SwitchOutcome.ClipboardBusy, "Clipboard busy")]
+		[InlineData(SwitchOutcome.Failed, "Switch failed (see log)")]
+		[InlineData(SwitchOutcome.Busy, "Idling...")]
+		[InlineData(SwitchOutcome.NoActiveWindow, "Idling...")]
+		public void GetStatusTextForOutcome_AllSwitchOutcomes_ReturnsExpectedStatusLabel(
+			SwitchOutcome outcome,
+			string expectedStatus
+		) {
+			// When
+			string actualStatus = MainWindow.GetStatusTextForOutcome(outcome);
+
+			// Then
+			Assert.Equal(expectedStatus, actualStatus);
+		}
+
+		[Fact]
+		public void EvaluateCapturedMainHotkey_WindowsLayoutHotkey_RejectsWithoutClearingNavKey() {
+			// When
+			var (actualAccepted, actualClearNav) = MainWindow.EvaluateCapturedMainHotkey(
+				[0x5B, 0x20],
+				0x09,
+				_ => true
+			);
+
+			// Then
+			Assert.False(actualAccepted);
+			Assert.False(actualClearNav);
+		}
+
+		[Fact]
+		public void EvaluateCapturedMainHotkey_OverlapsExistingNavigationKey_AcceptsAndFlagsNavKeyClear() {
+			// Given: main hotkey [LCtrl, Tab] overlaps NavigationKey = Tab
+			// When
+			var (actualAccepted, actualClearNav) = MainWindow.EvaluateCapturedMainHotkey(
+				[0xA2, 0x09],
+				0x09,
+				_ => false
+			);
+
+			// Then
+			Assert.True(actualAccepted);
+			Assert.True(actualClearNav);
+		}
+
+		[Fact]
+		public void EvaluateCapturedMainHotkey_ValidNonOverlappingHotkey_AcceptsWithoutClearingNavKey() {
+			// When
+			var (actualAccepted, actualClearNav) = MainWindow.EvaluateCapturedMainHotkey(
+				[0xA2, 0x51],
+				0x09,
+				_ => false
+			);
+
+			// Then
+			Assert.True(actualAccepted);
+			Assert.False(actualClearNav);
+		}
+
 		#endregion
 
 		#region RadialMenuWindow Pure Helpers
@@ -173,14 +240,110 @@ namespace Switcher.Tests {
 			Assert.Equal(0, actualIndex);
 		}
 
-		[Fact]
-		public void ComputeSliceIndexFromRay_ZeroSlices_ReturnsDeadZone() {
+		[Theory]
+		[InlineData(40, 0, 2, 0)]   // 90 deg in 2-slice (0..180) -> slice 0
+		[InlineData(-40, 0, 2, 1)]  // 270 deg in 2-slice (180..360) -> slice 1
+		[InlineData(40, -20, 3, 0)] // ~63 deg in 3-slice (0..120) -> slice 0
+		[InlineData(0, 50, 3, 1)]   // 180 deg in 3-slice (120..240) -> slice 1
+		[InlineData(-40, -20, 3, 2)] // ~297 deg in 3-slice (240..360) -> slice 2
+		public void ComputeSliceIndexFromRay_TwoAndThreeSlices_SelectsExpectedSlice(
+			double dx,
+			double dy,
+			int sliceCount,
+			int expectedSliceIndex
+		) {
 			// When
-			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(50, 50, 1.0, 20, 0, out bool actualDeadZone);
+			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(dx, dy, 1.0, 20, sliceCount, out bool actualDeadZone);
+
+			// Then
+			Assert.False(actualDeadZone);
+			Assert.Equal(expectedSliceIndex, actualIndex);
+		}
+
+		[Fact]
+		public void ComputeSliceIndexFromRay_AngleRoundingTo360Degrees_ClampsToLastSliceIndex() {
+			// Given: Atan2(-50, -1e-14)*180/PI + 90 is ~ -1.14e-14 (< 0), so + 360.0 rounds to exact 360.0 -> index == 4 -> clamped to 3
+			// When
+			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(-1e-14, -50, 1.0, 20, 4, out bool actualDeadZone);
+
+			// Then
+			Assert.False(actualDeadZone);
+			Assert.Equal(3, actualIndex);
+		}
+
+		[Theory]
+		[InlineData(0)]
+		[InlineData(-3)]
+		public void ComputeSliceIndexFromRay_ZeroOrNegativeSlices_ReturnsDeadZone(int sliceCount) {
+			// When
+			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(50, 50, 1.0, 20, sliceCount, out bool actualDeadZone);
 
 			// Then
 			Assert.True(actualDeadZone);
 			Assert.Equal(-1, actualIndex);
+		}
+
+		[Fact]
+		public void ComputeClampedWindowPosition_TargetInsideMonitorWorkArea_CentersWindowAtTarget() {
+			// When
+			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
+				targetX: 500, targetY: 400, winWidthPx: 220, winHeightPx: 220,
+				workLeft: 0, workTop: 0, workRight: 1920, workBottom: 1040
+			);
+
+			// Then
+			Assert.Equal(390, actualLeft);
+			Assert.Equal(290, actualTop);
+			Assert.Equal(500, actualCenterX);
+			Assert.Equal(400, actualCenterY);
+		}
+
+		[Fact]
+		public void ComputeClampedWindowPosition_TargetNearTopLeftEdge_ClampsToWorkAreaOriginAndUpdatesCenter() {
+			// When
+			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
+				targetX: 20, targetY: 10, winWidthPx: 220, winHeightPx: 220,
+				workLeft: 0, workTop: 0, workRight: 1920, workBottom: 1040
+			);
+
+			// Then
+			Assert.Equal(0, actualLeft);
+			Assert.Equal(0, actualTop);
+			Assert.Equal(110, actualCenterX);
+			Assert.Equal(110, actualCenterY);
+		}
+
+		[Fact]
+		public void ComputeClampedWindowPosition_TargetNearBottomRightEdge_ClampsInsideWorkAreaAndUpdatesCenter() {
+			// When
+			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
+				targetX: 1910, targetY: 1030, winWidthPx: 220, winHeightPx: 220,
+				workLeft: 0, workTop: 0, workRight: 1920, workBottom: 1040
+			);
+
+			// Then
+			Assert.Equal(1700, actualLeft);
+			Assert.Equal(820, actualTop);
+			Assert.Equal(1810, actualCenterX);
+			Assert.Equal(930, actualCenterY);
+		}
+
+		[Theory]
+		[InlineData(100, 100, 107, 100, false)] // 7 px < 8 px threshold
+		[InlineData(100, 100, 108, 100, true)]  // 8 px == threshold
+		[InlineData(100, 100, 106, 106, true)]  // hypot(6, 6) = 8.48 px >= 8 px
+		public void ShouldActivateAnchorCursor_DistanceRelativeToThreshold_ReturnsExpectedActivation(
+			int initialX,
+			int initialY,
+			int currentX,
+			int currentY,
+			bool expectedActivate
+		) {
+			// When
+			bool actualActivate = RadialMenuWindow.ShouldActivateAnchorCursor(initialX, initialY, currentX, currentY);
+
+			// Then
+			Assert.Equal(expectedActivate, actualActivate);
 		}
 
 		[Theory]
@@ -248,9 +411,9 @@ namespace Switcher.Tests {
 		#region LanguageSettingsWindow Pure Helpers
 
 		[Fact]
-		public void PartitionLayouts_ValidLoopWithUnknownAndDuplicates_SeparatesActiveAndRemainingAvailable() {
-			// Given
-			string[] configuredLoop = ["russian", "RUSSIAN", "nonexistent", "german"];
+		public void PartitionLayouts_ValidLoopWithUnknownUpperCaseAndDuplicates_NormalizesToCanonicalCasingAndDeduplicates() {
+			// Given: "RUSSIAN" appears BEFORE lowercase "russian" so canonical casing from availableLayouts is actually tested
+			string[] configuredLoop = ["RUSSIAN", "russian", "nonexistent", "GERMAN"];
 			string[] available = ["english", "russian", "german", "ukrainian"];
 
 			// When
