@@ -7,7 +7,6 @@ namespace Switcher.Services {
 	internal interface IKeyboardPlatform {
 		bool IsKeyPhysicallyDown(int vk);
 		void SendMenuMaskKey();
-		(string? Hotkey, string? LanguageHotkey) ReadWindowsLayoutToggleSettings();
 		Task DelayAsync(TimeSpan delay, CancellationToken token);
 	}
 
@@ -55,6 +54,7 @@ namespace Switcher.Services {
 
 		private AppConfig _config = new();
 		private CancellationTokenSource? _listenCts;
+		internal Task? CaptureTimeoutTask { get; private set; }
 
 		public bool IsHookInstalled => _isHookInstalled;
 
@@ -148,15 +148,22 @@ namespace Switcher.Services {
 		}
 
 		private void WatchdogTick(object? state) {
+			TryTriggerWatchdog();
+		}
+
+		internal bool TryTriggerWatchdog() {
 			if (_disposed)
-				return;
+				return false;
 
 			bool idle;
 			lock (_stateLock)
 				idle = !_isHotkeyHeld && !_isCapturing && _pressedKeys.Count == 0;
 
-			if (idle)
-				Reinstall();
+			if (!idle)
+				return false;
+
+			Reinstall();
+			return true;
 		}
 
 		public void SetConfig(AppConfig config) {
@@ -239,7 +246,7 @@ namespace Switcher.Services {
 			_listenCts = new CancellationTokenSource();
 			var token = _listenCts.Token;
 
-			_ = Task.Run(async () => {
+			CaptureTimeoutTask = Task.Run(async () => {
 				try {
 					for (int i = 5; i > 0; i--) {
 						token.ThrowIfCancellationRequested();
@@ -255,32 +262,22 @@ namespace Switcher.Services {
 						await _platform.DelayAsync(TimeSpan.FromSeconds(1), token);
 					}
 
-					int? capturedSingle = null;
 					List<int>? capturedCombo = null;
 					bool canceled = false;
 					bool shouldNotify = false;
 
 					lock (_stateLock) {
 						if (_isCapturing && _captureGeneration == generation && !token.IsCancellationRequested) {
-							if (_captureSingle) {
-								if (_capturedVkCodes.Count > 0)
-									capturedSingle = _capturedVkCodes[0];
-								else
-									canceled = true;
-							} else {
-								if (IsValidCapturedHotkeyLocked())
-									capturedCombo = [.. _capturedVkCodes];
-								else
-									canceled = true;
-							}
+							if (!_captureSingle && IsValidCapturedHotkeyLocked())
+								capturedCombo = [.. _capturedVkCodes];
+							else
+								canceled = true;
 
 							StopCapturingLocked(notify: true, out shouldNotify);
 						}
 					}
 
-					if (capturedSingle.HasValue)
-						SingleKeyCaptured?.Invoke(capturedSingle.Value);
-					else if (capturedCombo != null)
+					if (capturedCombo != null)
 						HotkeyCaptured?.Invoke(capturedCombo);
 					else if (canceled)
 						ListeningCanceled?.Invoke();
@@ -594,8 +591,20 @@ namespace Switcher.Services {
 		}
 
 		public static bool IsWindowsLayoutHotkey(List<int> keys) {
-			var (hotkeyStr, langHotkeyStr) = Win32KeyboardPlatform.Instance.ReadWindowsLayoutToggleSettings();
+			var (hotkeyStr, langHotkeyStr) = ReadWindowsLayoutToggleSettings();
 			return IsWindowsLayoutHotkey(keys, hotkeyStr, langHotkeyStr);
+		}
+
+		private static (string? Hotkey, string? LanguageHotkey) ReadWindowsLayoutToggleSettings() {
+			try {
+				using var key = Registry.CurrentUser.OpenSubKey(@"Keyboard Layout\Toggle");
+				if (key != null)
+					return (key.GetValue("Hotkey") as string, key.GetValue("Language Hotkey") as string);
+			} catch (Exception ex) {
+				LogService.Warn($"Failed to read Windows layout toggle registry key: {ex.Message}");
+			}
+
+			return (null, null);
 		}
 
 		internal static bool IsWindowsLayoutHotkey(List<int>? keys, string? hotkeyStr, string? langHotkeyStr) {
@@ -658,18 +667,6 @@ namespace Switcher.Services {
 			public bool IsKeyPhysicallyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 
 			public void SendMenuMaskKey() => KeyboardHookService.SendMenuMaskKey();
-
-			public (string? Hotkey, string? LanguageHotkey) ReadWindowsLayoutToggleSettings() {
-				try {
-					using var key = Registry.CurrentUser.OpenSubKey(@"Keyboard Layout\Toggle");
-					if (key != null)
-						return (key.GetValue("Hotkey") as string, key.GetValue("Language Hotkey") as string);
-				} catch (Exception ex) {
-					LogService.Warn($"Failed to read Windows layout toggle registry key: {ex.Message}");
-				}
-
-				return (null, null);
-			}
 
 			public Task DelayAsync(TimeSpan delay, CancellationToken token) => Task.Delay(delay, token);
 		}

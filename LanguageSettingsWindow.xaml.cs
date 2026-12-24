@@ -34,13 +34,17 @@ namespace Switcher {
 			IEnumerable<string> availableLayouts
 		) {
 			var availableList = availableLayouts.ToList();
-			var knownLayouts = availableList.ToHashSet(StringComparer.OrdinalIgnoreCase);
-			var active = new List<string>();
+			var canonicalByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+			foreach (var layout in availableList)
+				canonicalByName.TryAdd(layout, layout);
 
+			var active = new List<string>();
 			if (configuredLoop != null) {
 				foreach (var layout in configuredLoop) {
-					if (knownLayouts.Contains(layout) && !active.Contains(layout, StringComparer.OrdinalIgnoreCase))
-						active.Add(layout);
+					if (canonicalByName.TryGetValue(layout, out string? canonical) &&
+						!active.Contains(canonical, StringComparer.OrdinalIgnoreCase)) {
+						active.Add(canonical);
+					}
 				}
 			}
 

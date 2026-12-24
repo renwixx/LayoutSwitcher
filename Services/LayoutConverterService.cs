@@ -301,9 +301,12 @@ namespace Switcher.Services {
 					return;
 
 				var boundLayouts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+				var seenHkls = new HashSet<IntPtr>();
 
 				for (int i = 0; i < hkls.Length; i++) {
 					IntPtr hkl = hkls[i];
+					if (!seenHkls.Add(hkl))
+						continue;
 					ushort langId = (ushort)(hkl.ToInt64() & 0xFFFF);
 
 					var (baseToLayout, layoutToBase) = _systemLayoutProvider.ExtractHklCharacterMap(hkl);

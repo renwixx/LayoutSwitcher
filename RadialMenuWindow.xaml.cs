@@ -169,25 +169,43 @@ namespace Switcher {
 
 			int leftPx = screenTarget.X - winWidthPx / 2;
 			int topPx = screenTarget.Y - winHeightPx / 2;
+			int centerX = screenTarget.X;
+			int centerY = screenTarget.Y;
 
 			IntPtr hMonitor = MonitorFromPoint(screenTarget, MONITOR_DEFAULTTONEAREST);
 			if (hMonitor != IntPtr.Zero) {
 				var monitorInfo = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
 				if (GetMonitorInfo(hMonitor, ref monitorInfo)) {
 					RECT work = monitorInfo.rcWork;
-					int maxLeft = Math.Max(work.left, work.right - winWidthPx);
-					int maxTop = Math.Max(work.top, work.bottom - winHeightPx);
-					leftPx = Math.Clamp(leftPx, work.left, maxLeft);
-					topPx = Math.Clamp(topPx, work.top, maxTop);
+					(leftPx, topPx, centerX, centerY) = ComputeClampedWindowPosition(
+						screenTarget.X, screenTarget.Y, winWidthPx, winHeightPx,
+						work.left, work.top, work.right, work.bottom
+					);
 				}
 			}
 
 			Left = leftPx / scaleX;
 			Top = topPx / scaleY;
-			_screenCenter = new POINT {
-				X = leftPx + winWidthPx / 2,
-				Y = topPx + winHeightPx / 2
-			};
+			_screenCenter = new POINT { X = centerX, Y = centerY };
+		}
+
+		internal static (int LeftPx, int TopPx, int CenterX, int CenterY) ComputeClampedWindowPosition(
+			int targetX,
+			int targetY,
+			int winWidthPx,
+			int winHeightPx,
+			int workLeft,
+			int workTop,
+			int workRight,
+			int workBottom
+		) {
+			int leftPx = targetX - winWidthPx / 2;
+			int topPx = targetY - winHeightPx / 2;
+			int maxLeft = Math.Max(workLeft, workRight - winWidthPx);
+			int maxTop = Math.Max(workTop, workBottom - winHeightPx);
+			leftPx = Math.Clamp(leftPx, workLeft, maxLeft);
+			topPx = Math.Clamp(topPx, workTop, maxTop);
+			return (leftPx, topPx, leftPx + winWidthPx / 2, topPx + winHeightPx / 2);
 		}
 
 		private void DrawMenu() {
@@ -297,14 +315,21 @@ namespace Switcher {
 
 			// When anchored at caret, require deliberate mouse movement before engaging ray selection.
 			if (_openedAtAnchor && !_cursorActivated) {
-				double moveDist = double.Hypot(p.X - _initialCursor.X, p.Y - _initialCursor.Y);
-				if (moveDist < 8)
+				if (!ShouldActivateAnchorCursor(_initialCursor.X, _initialCursor.Y, p.X, p.Y))
 					return;
 				_cursorActivated = true;
 			}
 
 			UpdateSelectionByRay(p);
 		}
+
+		internal static bool ShouldActivateAnchorCursor(
+			int initialX,
+			int initialY,
+			int currentX,
+			int currentY,
+			double thresholdPx = 8.0
+		) => double.Hypot(currentX - initialX, currentY - initialY) >= thresholdPx;
 
 		private void UpdateSelectionByRay(POINT cursor) {
 			int count = _items.Count;

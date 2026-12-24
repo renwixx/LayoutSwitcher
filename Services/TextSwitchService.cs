@@ -290,19 +290,19 @@ namespace Switcher.Services {
 		}
 
 		private async Task<(bool Success, object? Backup)> TryBackupClipboardAsync(int retries = 5, int delayMs = 20) {
+			Exception? lastError = null;
 			for (int i = 0; i < retries; i++) {
 				try {
 					return (true, _platform.CaptureClipboardBackup());
 				} catch (Exception ex) {
-					if (i == retries - 1) {
-						LogService.Warn($"Failed to read clipboard for backup: {ex.Message}");
-						return (false, null);
-					}
-
-					await _platform.DelayAsync(delayMs);
+					lastError = ex;
+					if (i < retries - 1)
+						await _platform.DelayAsync(delayMs);
 				}
 			}
 
+			if (lastError != null)
+				LogService.Warn($"Failed to read clipboard for backup: {lastError.Message}");
 			return (false, null);
 		}
 
@@ -353,16 +353,57 @@ namespace Switcher.Services {
 			return IntPtr.Zero;
 		}
 
+		private static readonly HashSet<string> ClipboardMetaFormats = new(StringComparer.OrdinalIgnoreCase) {
+			"ExcludeClipboardContentFromMonitorProcessing",
+			"CanIncludeInClipboardHistory",
+			"CanUploadToCloudClipboard"
+		};
+
+		internal static void ApplyClipboardHistoryExclusion(DataObject data) {
+			// Windows expects raw 4-byte DWORDs for Cloud Clipboard / Clipboard History exclusion formats.
+			data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(BitConverter.GetBytes(1)));
+			data.SetData("CanIncludeInClipboardHistory", new MemoryStream(BitConverter.GetBytes(0)));
+			data.SetData("CanUploadToCloudClipboard", new MemoryStream(BitConverter.GetBytes(0)));
+		}
+
+		internal static DataObject? CloneDataObjectForBackup(IDataObject? current) {
+			if (current == null)
+				return null;
+
+			var formats = current.GetFormats(false);
+			if (formats == null || formats.Length == 0)
+				return null;
+
+			var backup = new DataObject();
+			int copiedCount = 0;
+
+			foreach (var format in formats) {
+				if (ClipboardMetaFormats.Contains(format))
+					continue;
+
+				try {
+					var data = current.GetData(format, false);
+					if (data != null) {
+						backup.SetData(format, data, false);
+						copiedCount++;
+					}
+				} catch (Exception) {
+				}
+			}
+
+			if (copiedCount == 0) {
+				LogService.Warn("Clipboard contained only unreadable formats; backup skipped");
+				return null;
+			}
+
+			ApplyClipboardHistoryExclusion(backup);
+			return backup;
+		}
+
 		private sealed class Win32TextSwitchPlatform : ITextSwitchPlatform {
 			public static readonly Win32TextSwitchPlatform Instance = new();
 
 			private static readonly bool CurrentProcessElevated = CheckCurrentProcessElevated();
-
-			private static readonly HashSet<string> ClipboardMetaFormats = new(StringComparer.OrdinalIgnoreCase) {
-				"ExcludeClipboardContentFromMonitorProcessing",
-				"CanIncludeInClipboardHistory",
-				"CanUploadToCloudClipboard"
-			};
 
 			public bool IsCurrentProcessElevated => CurrentProcessElevated;
 			public int ModifierReleaseTimeoutMs => 2000;
@@ -533,53 +574,14 @@ namespace Switcher.Services {
 				Clipboard.SetDataObject(data, false);
 			}
 
-			public object? CaptureClipboardBackup() {
-				var current = Clipboard.GetDataObject();
-				if (current == null)
-					return null;
-
-				var formats = current.GetFormats(false);
-				if (formats == null || formats.Length == 0)
-					return null;
-
-				var backup = new DataObject();
-				int copiedCount = 0;
-
-				foreach (var format in formats) {
-					if (ClipboardMetaFormats.Contains(format))
-						continue;
-
-					try {
-						var data = current.GetData(format, false);
-						if (data != null) {
-							backup.SetData(format, data, false);
-							copiedCount++;
-						}
-					} catch (Exception) {
-					}
-				}
-
-				if (copiedCount == 0) {
-					LogService.Warn("Clipboard contained only unreadable formats; backup skipped");
-					return null;
-				}
-
-				ApplyClipboardHistoryExclusion(backup);
-				return backup;
-			}
+			public object? CaptureClipboardBackup() =>
+				CloneDataObjectForBackup(Clipboard.GetDataObject());
 
 			public void RestoreClipboardBackup(object backup) =>
 				Clipboard.SetDataObject((IDataObject)backup, true);
 
 			public Task DelayAsync(int milliseconds, CancellationToken cancellationToken = default) =>
 				Task.Delay(milliseconds, cancellationToken);
-
-			private static void ApplyClipboardHistoryExclusion(DataObject data) {
-				// Windows expects raw 4-byte DWORDs for Cloud Clipboard / Clipboard History exclusion formats.
-				data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(BitConverter.GetBytes(1)));
-				data.SetData("CanIncludeInClipboardHistory", new MemoryStream(BitConverter.GetBytes(0)));
-				data.SetData("CanUploadToCloudClipboard", new MemoryStream(BitConverter.GetBytes(0)));
-			}
 
 			private static bool CheckCurrentProcessElevated() {
 				try {

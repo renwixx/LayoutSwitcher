@@ -43,11 +43,14 @@ namespace Switcher.Services {
 		public static AppConfig Load(string? filePath = null) => Load(out _, filePath);
 
 		public static bool Save(AppConfig config, string? filePath = null) =>
-			Save(config, filePath, Environment.CurrentDirectory);
+			Save(config, filePath, Environment.CurrentDirectory, AppDataConfigPath);
 
-		internal static bool Save(AppConfig config, string? filePath, string baseDirectory) {
+		internal static bool Save(AppConfig config, string? filePath, string baseDirectory) =>
+			Save(config, filePath, baseDirectory, AppDataConfigPath);
+
+		internal static bool Save(AppConfig config, string? filePath, string baseDirectory, string defaultAppDataPath) {
 			string targetPath = filePath == null
-				? AppDataConfigPath
+				? defaultAppDataPath
 				: Path.GetFullPath(filePath, baseDirectory);
 			string tmpPath = targetPath + ".tmp";
 			try {

@@ -10,8 +10,11 @@ namespace Switcher.Services {
 		internal static AsyncLocal<long?> ScopedMaxLogBytes { get; } = new();
 
 		public static string LogDirectory =>
-			ScopedLogDirectory.Value
-			?? DefaultLogDirectoryOverride
+			ResolveLogDirectory(ScopedLogDirectory.Value, DefaultLogDirectoryOverride);
+
+		internal static string ResolveLogDirectory(string? scopedOverride, string? defaultOverride) =>
+			scopedOverride
+			?? defaultOverride
 			?? Path.Combine(
 				Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
 				"Switcher"

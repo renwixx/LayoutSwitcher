@@ -304,6 +304,18 @@ namespace Switcher {
 			});
 		}
 
+		internal static (bool Accepted, bool ClearNavKey) EvaluateCapturedMainHotkey(
+			List<int> keys,
+			int? currentNavigationKey,
+			Func<List<int>, bool> isWindowsLayoutHotkey
+		) {
+			if (isWindowsLayoutHotkey(keys))
+				return (false, false);
+
+			bool clearNav = KeyboardHookService.HotkeyContainsKey(keys, currentNavigationKey);
+			return (true, clearNav);
+		}
+
 		private void HandleHotkeyCaptured(List<int> keys) {
 			Dispatcher.InvokeAsync(() => {
 				if (!_isCapturingMain)
@@ -311,7 +323,8 @@ namespace Switcher {
 
 				_isCapturingMain = false;
 
-				if (KeyboardHookService.IsWindowsLayoutHotkey(keys)) {
+				var (accepted, clearNav) = EvaluateCapturedMainHotkey(keys, _config.NavigationKey, KeyboardHookService.IsWindowsLayoutHotkey);
+				if (!accepted) {
 					_keyboardHook?.ClearPressedKeys();
 					BindSelectedTextBox.Text = _originalBindingText;
 					MyNotifyIcon.ShowNotification(
@@ -321,11 +334,9 @@ namespace Switcher {
 					return;
 				}
 
-				bool navCleared = false;
-				if (KeyboardHookService.HotkeyContainsKey(keys, _config.NavigationKey)) {
+				if (clearNav) {
 					_config.NavigationKey = null;
 					BindNavigationTextBox.Text = NavHotkeyPlaceholder;
-					navCleared = true;
 				}
 
 				_config.HotkeyKeys = keys;
@@ -337,7 +348,7 @@ namespace Switcher {
 				BindSelectedTextBox.Text = text ?? MainHotkeyPlaceholder;
 
 				if (saved) {
-					string message = navCleared
+					string message = clearNav
 						? $"New hotkey saved: {text} (overlapping navigation key cleared)"
 						: $"New hotkey saved: {text}";
 					MyNotifyIcon.ShowNotification("Switcher", message);
@@ -541,7 +552,19 @@ namespace Switcher {
 			if (_isCapturingMain || _isCapturingNav || _keyboardHook?.IsPaused == true)
 				return;
 
-			StatusLabel.Text = outcome switch {
+			StatusLabel.Text = GetStatusTextForOutcome(outcome);
+
+			if (outcome == SwitchOutcome.ElevatedWindow && !_elevatedNoticeShown) {
+				_elevatedNoticeShown = true;
+				MyNotifyIcon.ShowNotification(
+					"Switcher",
+					"Cannot switch text in an elevated (Administrator) window unless Switcher also runs as Administrator."
+				);
+			}
+		}
+
+		internal static string GetStatusTextForOutcome(SwitchOutcome outcome) {
+			return outcome switch {
 				SwitchOutcome.Switched => "Switched",
 				SwitchOutcome.NoSelection => "No text selected",
 				SwitchOutcome.CopyTimeout => "Copy timed out",
@@ -553,14 +576,6 @@ namespace Switcher {
 				SwitchOutcome.Failed => "Switch failed (see log)",
 				_ => "Idling..."
 			};
-
-			if (outcome == SwitchOutcome.ElevatedWindow && !_elevatedNoticeShown) {
-				_elevatedNoticeShown = true;
-				MyNotifyIcon.ShowNotification(
-					"Switcher",
-					"Cannot switch text in an elevated (Administrator) window unless Switcher also runs as Administrator."
-				);
-			}
 		}
 
 		private void MyNotifyIcon_TrayMouseDoubleClick(object sender, RoutedEventArgs e) {
