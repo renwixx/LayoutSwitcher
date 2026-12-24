@@ -328,6 +328,38 @@ namespace Switcher.Tests {
 			Assert.Equal(930, actualCenterY);
 		}
 
+		[Fact]
+		public void ComputeClampedWindowPosition_SecondaryMonitorWithNegativeCoordinates_ClampsWithinMonitorWorkArea() {
+			// Given: secondary monitor to the left of primary with x in [-1920, 0)
+			// When
+			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
+				targetX: -1910, targetY: 50, winWidthPx: 220, winHeightPx: 220,
+				workLeft: -1920, workTop: 0, workRight: 0, workBottom: 1080
+			);
+
+			// Then
+			Assert.Equal(-1920, actualLeft);
+			Assert.Equal(0, actualTop);
+			Assert.Equal(-1810, actualCenterX);
+			Assert.Equal(110, actualCenterY);
+		}
+
+		[Fact]
+		public void ComputeClampedWindowPosition_WorkAreaSmallerThanWindow_PinsToWorkAreaOrigin() {
+			// Given: work area 150x150 smaller than 220x220 window -> maxLeft = workLeft, maxTop = workTop
+			// When
+			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
+				targetX: 100, targetY: 100, winWidthPx: 220, winHeightPx: 220,
+				workLeft: 10, workTop: 20, workRight: 160, workBottom: 170
+			);
+
+			// Then
+			Assert.Equal(10, actualLeft);
+			Assert.Equal(20, actualTop);
+			Assert.Equal(120, actualCenterX);
+			Assert.Equal(130, actualCenterY);
+		}
+
 		[Theory]
 		[InlineData(100, 100, 107, 100, false)] // 7 px < 8 px threshold
 		[InlineData(100, 100, 108, 100, true)]  // 8 px == threshold

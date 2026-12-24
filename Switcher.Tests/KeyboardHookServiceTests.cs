@@ -847,6 +847,7 @@ namespace Switcher.Tests {
 		public void TryTriggerWatchdog_WhileKeyPressedOrCapturingOrHeldOrDisposed_ReturnsFalse() {
 			// Given
 			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [VK_CAPS] });
+			using var _ = service;
 			platform.DelayHandler = (_, token) => Task.Delay(Timeout.Infinite, token);
 
 			// When / Then: key pressed
@@ -1320,17 +1321,20 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public async Task StartCapturing_StaleTimerCompletesWithoutCancellationAfterRestart_IgnoredByGenerationGuard() {
-			// Given: first capture's DelayAsync enters and ignores CancellationToken until after second capture starts
+		public async Task StartCapturing_StaleTimerCompletesFifthTickAfterRestart_IgnoredByPostLoopGenerationGuard() {
+			// Given: ticks 1..4 pass immediately; tick 5 blocks until after StartCapturing restarts so execution reaches the post-loop lock check
 			var (service, platform) = CreateService();
 			using var _ = service;
-			var firstDelayEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-			var firstTickRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			var fifthDelayEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			var fifthTickRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 			int callNum = 0;
 			platform.DelayHandler = async (_, token) => {
-				if (Interlocked.Increment(ref callNum) == 1) {
-					firstDelayEntered.TrySetResult();
-					await firstTickRelease.Task;
+				int current = Interlocked.Increment(ref callNum);
+				if (current < 5)
+					return;
+				if (current == 5) {
+					fifthDelayEntered.TrySetResult();
+					await fifthTickRelease.Task;
 				} else {
 					await Task.Delay(Timeout.Infinite, token);
 				}
@@ -1343,12 +1347,12 @@ namespace Switcher.Tests {
 
 			service.StartCapturing(singleKey: false);
 			Task firstTask = service.CaptureTimeoutTask!;
-			await firstDelayEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+			await fifthDelayEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
 			service.StartCapturing(singleKey: true);
 
-			// When: release stale first task after generation moved on
-			firstTickRelease.SetResult();
+			// When: release tick 5 so the stale loop finishes and enters the post-loop generation guard
+			fifthTickRelease.SetResult();
 			await firstTask.WaitAsync(TimeSpan.FromSeconds(2));
 
 			// Then: stale task exited cleanly without canceling or stopping the active second capture

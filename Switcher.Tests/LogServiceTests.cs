@@ -207,10 +207,21 @@ namespace Switcher.Tests {
 			// When
 			Exception? actualException = await Record.ExceptionAsync(() => Task.WhenAll(writers));
 
-			// Then
+			// Then: both files exist, are non-empty, and every line is intact (no interleaved/corrupt writes)
 			Assert.Null(actualException);
-			Assert.True(File.Exists(LogService.LogFilePath));
-			Assert.True(File.Exists(_temp.GetPath("log.old.txt")));
+			string currentPath = LogService.LogFilePath;
+			string oldPath = _temp.GetPath("log.old.txt");
+			Assert.True(File.Exists(currentPath));
+			Assert.True(File.Exists(oldPath));
+
+			string[] currentLines = File.ReadAllLines(currentPath);
+			string[] oldLines = File.ReadAllLines(oldPath);
+			Assert.NotEmpty(currentLines);
+			Assert.NotEmpty(oldLines);
+
+			const string linePattern = @"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] \[INFO\] rot-worker-\d+-msg-\d+-padding-text$";
+			Assert.All(currentLines, line => Assert.Matches(linePattern, line));
+			Assert.All(oldLines, line => Assert.Matches(linePattern, line));
 		}
 
 		[Fact]

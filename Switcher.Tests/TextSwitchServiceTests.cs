@@ -900,6 +900,21 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void CloneDataObjectForBackup_NullFormatsOrNullDataValues_ReturnsNull() {
+			// Given
+			var nullFormatsData = new StubDataObject(null);
+			var nullValueData = new StubDataObject(["UnicodeText"], _ => null);
+
+			// When
+			DataObject? actualFromNullFormats = TextSwitchService.CloneDataObjectForBackup(nullFormatsData);
+			DataObject? actualFromNullValue = TextSwitchService.CloneDataObjectForBackup(nullValueData);
+
+			// Then
+			Assert.Null(actualFromNullFormats);
+			Assert.Null(actualFromNullValue);
+		}
+
+		[Fact]
 		public void CloneDataObjectForBackup_OnlyUnreadableAndMetaFormats_ReturnsNull() {
 			// Given
 			var data = new StubDataObject(
@@ -944,14 +959,14 @@ namespace Switcher.Tests {
 			Assert.Equal([0, 0, 0, 0], cloudStream.ToArray());
 		}
 
-		private sealed class StubDataObject(string[] formats, Func<string, object?>? getData = null) : IDataObject {
-			public string[] GetFormats() => formats;
-			public string[] GetFormats(bool autoConvert) => formats;
+		private sealed class StubDataObject(string[]? formats, Func<string, object?>? getData = null) : IDataObject {
+			public string[] GetFormats() => formats!;
+			public string[] GetFormats(bool autoConvert) => formats!;
 			public object? GetData(string format) => getData?.Invoke(format);
 			public object? GetData(string format, bool autoConvert) => getData?.Invoke(format);
 			public object? GetData(Type format) => null;
-			public bool GetDataPresent(string format) => formats.Contains(format);
-			public bool GetDataPresent(string format, bool autoConvert) => formats.Contains(format);
+			public bool GetDataPresent(string format) => formats?.Contains(format) == true;
+			public bool GetDataPresent(string format, bool autoConvert) => formats?.Contains(format) == true;
 			public bool GetDataPresent(Type format) => false;
 			public void SetData(object data) { }
 			public void SetData(string format, object data) { }
