@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*.[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run tests
+        shell: pwsh
+        run: dotnet test Switcher.slnx -c Release
+
+      - name: Publish release archives
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.TrimStart('v', 'V')
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          dotnet publish Switcher.csproj -c Release -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -p:Version=$version `
+            -o publish/standalone
+
+          dotnet publish Switcher.csproj -c Release -r win-x64 `
+            --self-contained false `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -p:Version=$version `
+            -o publish/framework-dependent
+
+          $standaloneZip = "dist/Switcher-$tag-win-x64-standalone.zip"
+          $fxZip = "dist/Switcher-$tag-win-x64-framework-dependent.zip"
+
+          Compress-Archive -Path publish/standalone/* -DestinationPath $standaloneZip -Force
+          Compress-Archive -Path publish/framework-dependent/* -DestinationPath $fxZip -Force
+
+          Get-ChildItem dist/*.zip | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path dist/checksums.txt -Encoding ascii
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $args = @(
+            'release', 'create', $tag,
+            "dist/Switcher-$tag-win-x64-standalone.zip",
+            "dist/Switcher-$tag-win-x64-framework-dependent.zip",
+            'dist/checksums.txt',
+            '--title', "Switcher $tag",
+            '--generate-notes'
+          )
+          if ($tag -match '-') {
+            $args += '--prerelease'
+          }
+          gh @args
