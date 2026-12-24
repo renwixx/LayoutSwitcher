@@ -23,6 +23,24 @@ namespace Switcher {
 			}
 		}
 
+		internal static bool TryAddProcess(IList<string> items, string rawInput) {
+			string normalized = ConfigService.NormalizeProcessName(rawInput);
+			if (string.IsNullOrWhiteSpace(normalized))
+				return false;
+
+			if (items.Any(existing => string.Equals(existing, normalized, StringComparison.OrdinalIgnoreCase)))
+				return false;
+
+			items.Add(normalized);
+			return true;
+		}
+
+		internal static void ResetToDefaults(IList<string> items) {
+			items.Clear();
+			foreach (string proc in AppConfig.DefaultExcludedProcesses)
+				items.Add(proc);
+		}
+
 		private void ProcessNameTextBox_KeyDown(object sender, KeyEventArgs e) {
 			if (e.Key == Key.Enter) {
 				AddCurrentInput();
@@ -35,13 +53,7 @@ namespace Switcher {
 		}
 
 		private void AddCurrentInput() {
-			string normalized = ConfigService.NormalizeProcessName(ProcessNameTextBox.Text);
-			if (string.IsNullOrWhiteSpace(normalized))
-				return;
-
-			if (!ExcludedProcesses.Contains(normalized, StringComparer.OrdinalIgnoreCase))
-				ExcludedProcesses.Add(normalized);
-
+			TryAddProcess(ExcludedProcesses, ProcessNameTextBox.Text);
 			ProcessNameTextBox.Clear();
 			ProcessNameTextBox.Focus();
 		}
@@ -52,9 +64,7 @@ namespace Switcher {
 		}
 
 		private void ResetDefaults_Click(object sender, RoutedEventArgs e) {
-			ExcludedProcesses.Clear();
-			foreach (string proc in AppConfig.DefaultExcludedProcesses)
-				ExcludedProcesses.Add(proc);
+			ResetToDefaults(ExcludedProcesses);
 		}
 
 		private void Cancel_Click(object sender, RoutedEventArgs e) {

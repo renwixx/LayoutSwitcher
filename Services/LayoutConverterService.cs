@@ -94,9 +94,19 @@ namespace Switcher.Services {
 		public string BaseLayoutName => _baseLayout.Name;
 		public IReadOnlyList<string> LoadWarnings => _loadWarnings;
 
-		public LayoutConverterService(bool loadSystemLayouts = true, string? layoutsPath = null) {
-			_systemLayoutProvider = Win32SystemLayoutProvider.Instance;
-			LoadAndCompileLayouts(loadSystemLayouts, layoutsPath);
+		public LayoutConverterService(bool loadSystemLayouts = true, string? layoutsPath = null)
+			: this(loadSystemLayouts, layoutsPath, AppDataLayoutsPath, LocalLayoutsPath, Win32SystemLayoutProvider.Instance) {
+		}
+
+		internal LayoutConverterService(
+			bool loadSystemLayouts,
+			string? customPath,
+			string appDataPath,
+			string localPath,
+			ISystemLayoutProvider? systemLayoutProvider = null
+		) {
+			_systemLayoutProvider = systemLayoutProvider ?? Win32SystemLayoutProvider.Instance;
+			LoadAndCompileLayouts(loadSystemLayouts, customPath, appDataPath, localPath);
 		}
 
 		internal LayoutConverterService(List<LayoutDefinition> definitions, ISystemLayoutProvider? systemLayoutProvider = null) {
@@ -136,15 +146,15 @@ namespace Switcher.Services {
 			return valid;
 		}
 
-		private void LoadAndCompileLayouts(bool loadSystemLayouts, string? customPath) {
+		private void LoadAndCompileLayouts(bool loadSystemLayouts, string? customPath, string appDataPath, string localPath) {
 			List<LayoutDefinition> definitions;
 
 			try {
 				string? path = customPath != null
 					? (File.Exists(customPath) ? customPath : null)
-					: File.Exists(AppDataLayoutsPath)
-						? AppDataLayoutsPath
-						: File.Exists(LocalLayoutsPath) ? LocalLayoutsPath : null;
+					: File.Exists(appDataPath)
+						? appDataPath
+						: File.Exists(localPath) ? localPath : null;
 
 				if (path != null) {
 					var deserializer = new DeserializerBuilder()
@@ -163,7 +173,7 @@ namespace Switcher.Services {
 				} else {
 					definitions = GetFallbackDefinitions();
 					if (customPath == null)
-						SaveDefaultLayoutsFile(definitions);
+						SaveDefaultLayoutsFile(definitions, appDataPath);
 				}
 			} catch (Exception ex) {
 				LogService.Error("Failed to parse layouts.yaml", ex);
@@ -384,32 +394,54 @@ namespace Switcher.Services {
 
 		private static string? ResolveLayoutVariantName(IntPtr hkl, ushort langId) {
 			try {
-				ushort hiWord = (ushort)((hkl.ToInt64() >> 16) & 0xFFFF);
 				const string layoutsKeyPath = @"SYSTEM\CurrentControlSet\Control\Keyboard Layouts";
 				using var root = Registry.LocalMachine.OpenSubKey(layoutsKeyPath);
 				if (root == null)
 					return null;
 
-				if ((hiWord & 0xF000) == 0xF000) {
-					string targetLayoutId = (hiWord & 0x0FFF).ToString("X4");
-					foreach (string subName in root.GetSubKeyNames()) {
-						using var sub = root.OpenSubKey(subName);
-						if (string.Equals(sub?.GetValue("Layout Id") as string, targetLayoutId, StringComparison.OrdinalIgnoreCase))
-							return sub?.GetValue("Layout Text") as string;
-					}
-				} else {
-					string[] candidateKlids = [
-						$"{hiWord:X4}{langId:X4}",
-						$"0000{hiWord:X4}",
-						$"0000{langId:X4}"
-					];
-					foreach (string klid in candidateKlids) {
+				return ResolveLayoutVariantName(
+					hkl,
+					langId,
+					klid => {
 						using var sub = root.OpenSubKey(klid);
-						if (sub?.GetValue("Layout Text") is string text && !string.IsNullOrWhiteSpace(text))
-							return text;
+						return sub?.GetValue("Layout Text") as string;
+					},
+					targetLayoutId => {
+						foreach (string subName in root.GetSubKeyNames()) {
+							using var sub = root.OpenSubKey(subName);
+							if (string.Equals(sub?.GetValue("Layout Id") as string, targetLayoutId, StringComparison.OrdinalIgnoreCase))
+								return sub?.GetValue("Layout Text") as string;
+						}
+						return null;
 					}
-				}
+				);
 			} catch (Exception) {
+				return null;
+			}
+		}
+
+		internal static string? ResolveLayoutVariantName(
+			IntPtr hkl,
+			ushort langId,
+			Func<string, string?> lookupByKlid,
+			Func<string, string?> lookupByLayoutId
+		) {
+			ushort hiWord = (ushort)((hkl.ToInt64() >> 16) & 0xFFFF);
+			if ((hiWord & 0xF000) == 0xF000) {
+				string targetLayoutId = (hiWord & 0x0FFF).ToString("X4");
+				string? byId = lookupByLayoutId(targetLayoutId);
+				return string.IsNullOrWhiteSpace(byId) ? null : byId;
+			}
+
+			string[] candidateKlids = [
+				$"{hiWord:X4}{langId:X4}",
+				$"0000{hiWord:X4}",
+				$"0000{langId:X4}"
+			];
+			foreach (string klid in candidateKlids) {
+				string? text = lookupByKlid(klid);
+				if (!string.IsNullOrWhiteSpace(text))
+					return text;
 			}
 
 			return null;
@@ -792,7 +824,7 @@ namespace Switcher.Services {
 			];
 		}
 
-		private static void SaveDefaultLayoutsFile(List<LayoutDefinition> definitions) {
+		private static void SaveDefaultLayoutsFile(List<LayoutDefinition> definitions, string destinationPath) {
 			try {
 				var serializer = new SerializerBuilder()
 					.WithNamingConvention(CamelCaseNamingConvention.Instance)
@@ -802,9 +834,10 @@ namespace Switcher.Services {
 				var container = new LayoutContainer { Layouts = definitions };
 				var yaml = serializer.Serialize(container);
 
-				string dir = Path.GetDirectoryName(AppDataLayoutsPath)!;
-				Directory.CreateDirectory(dir);
-				File.WriteAllText(AppDataLayoutsPath, yaml);
+				string? dir = Path.GetDirectoryName(destinationPath);
+				if (!string.IsNullOrEmpty(dir))
+					Directory.CreateDirectory(dir);
+				File.WriteAllText(destinationPath, yaml);
 			} catch (Exception ex) {
 				LogService.Error("Failed to save default layouts.yaml", ex);
 			}

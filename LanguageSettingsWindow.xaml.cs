@@ -22,19 +22,55 @@ namespace Switcher {
 		}
 
 		private void Window_Loaded(object sender, RoutedEventArgs e) {
-			var knownLayouts = _layoutConverter.AvailableLayouts.ToHashSet(StringComparer.OrdinalIgnoreCase);
+			var (active, available) = PartitionLayouts(_config.LayoutLoop, _layoutConverter.AvailableLayouts);
+			foreach (var layout in active)
+				ActiveLayouts.Add(layout);
+			foreach (var layout in available)
+				AvailableLayouts.Add(layout);
+		}
 
-			if (_config.LayoutLoop != null) {
-				foreach (var layout in _config.LayoutLoop) {
-					if (knownLayouts.Contains(layout) && !ActiveLayouts.Contains(layout, StringComparer.OrdinalIgnoreCase))
-						ActiveLayouts.Add(layout);
+		internal static (List<string> Active, List<string> Available) PartitionLayouts(
+			IEnumerable<string>? configuredLoop,
+			IEnumerable<string> availableLayouts
+		) {
+			var availableList = availableLayouts.ToList();
+			var knownLayouts = availableList.ToHashSet(StringComparer.OrdinalIgnoreCase);
+			var active = new List<string>();
+
+			if (configuredLoop != null) {
+				foreach (var layout in configuredLoop) {
+					if (knownLayouts.Contains(layout) && !active.Contains(layout, StringComparer.OrdinalIgnoreCase))
+						active.Add(layout);
 				}
 			}
 
-			foreach (var layout in _layoutConverter.AvailableLayouts) {
-				if (!ActiveLayouts.Contains(layout, StringComparer.OrdinalIgnoreCase))
-					AvailableLayouts.Add(layout);
+			var available = new List<string>();
+			foreach (var layout in availableList) {
+				if (!active.Contains(layout, StringComparer.OrdinalIgnoreCase))
+					available.Add(layout);
 			}
+
+			return (active, available);
+		}
+
+		internal static int MoveItemUp(IList<string> items, int index) {
+			if (index <= 0 || index >= items.Count)
+				return index;
+
+			string item = items[index];
+			items.RemoveAt(index);
+			items.Insert(index - 1, item);
+			return index - 1;
+		}
+
+		internal static int MoveItemDown(IList<string> items, int index) {
+			if (index < 0 || index >= items.Count - 1)
+				return index;
+
+			string item = items[index];
+			items.RemoveAt(index);
+			items.Insert(index + 1, item);
+			return index + 1;
 		}
 
 		private void Add_Click(object sender, RoutedEventArgs e) => AddSelected();
@@ -60,23 +96,15 @@ namespace Switcher {
 		}
 
 		private void MoveUp_Click(object sender, RoutedEventArgs e) {
-			int index = ActiveListBox.SelectedIndex;
-			if (index > 0) {
-				string item = ActiveLayouts[index];
-				ActiveLayouts.RemoveAt(index);
-				ActiveLayouts.Insert(index - 1, item);
-				ActiveListBox.SelectedIndex = index - 1;
-			}
+			int newIndex = MoveItemUp(ActiveLayouts, ActiveListBox.SelectedIndex);
+			if (newIndex != ActiveListBox.SelectedIndex)
+				ActiveListBox.SelectedIndex = newIndex;
 		}
 
 		private void MoveDown_Click(object sender, RoutedEventArgs e) {
-			int index = ActiveListBox.SelectedIndex;
-			if (index >= 0 && index < ActiveLayouts.Count - 1) {
-				string item = ActiveLayouts[index];
-				ActiveLayouts.RemoveAt(index);
-				ActiveLayouts.Insert(index + 1, item);
-				ActiveListBox.SelectedIndex = index + 1;
-			}
+			int newIndex = MoveItemDown(ActiveLayouts, ActiveListBox.SelectedIndex);
+			if (newIndex != ActiveListBox.SelectedIndex)
+				ActiveListBox.SelectedIndex = newIndex;
 		}
 
 		private void Cancel_Click(object sender, RoutedEventArgs e) {
