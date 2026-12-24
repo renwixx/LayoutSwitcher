@@ -131,13 +131,18 @@ namespace Switcher {
 		private static string GetVersionString() {
 			var asm = Assembly.GetExecutingAssembly();
 			string? info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-			if (!string.IsNullOrWhiteSpace(info)) {
-				int plus = info.IndexOf('+');
-				return "v" + (plus >= 0 ? info[..plus] : info);
+			return FormatVersionString(info, asm.GetName().Version);
+		}
+
+		internal static string FormatVersionString(string? informationalVersion, Version? assemblyVersion) {
+			if (!string.IsNullOrWhiteSpace(informationalVersion)) {
+				int plus = informationalVersion.IndexOf('+');
+				return "v" + (plus >= 0 ? informationalVersion[..plus] : informationalVersion);
 			}
 
-			var ver = asm.GetName().Version;
-			return ver != null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "v1.0.0";
+			return assemblyVersion != null
+				? $"v{assemblyVersion.Major}.{assemblyVersion.Minor}.{assemblyVersion.Build}"
+				: "v1.0.0";
 		}
 
 		private void Window_Closing(object? sender, CancelEventArgs e) {
@@ -462,17 +467,7 @@ namespace Switcher {
 					return;
 
 				string? currentLayoutName = _textSwitchService.GetCurrentLayoutName();
-				var ordered = new List<string>(sanitizedLoop.Count);
-				int curIdx = currentLayoutName != null
-					? sanitizedLoop.FindIndex(l => string.Equals(l, currentLayoutName, StringComparison.OrdinalIgnoreCase))
-					: -1;
-
-				if (curIdx >= 0) {
-					for (int i = 1; i <= sanitizedLoop.Count; i++)
-						ordered.Add(sanitizedLoop[(curIdx + i) % sanitizedLoop.Count]);
-				} else {
-					ordered.AddRange(sanitizedLoop);
-				}
+				var ordered = BuildOrderedLayouts(sanitizedLoop, currentLayoutName);
 
 				var menuItems = ordered
 					.Select(name => new RadialMenuItem(name, _layoutConverter.GetDisplayCode(name)))
@@ -484,6 +479,22 @@ namespace Switcher {
 
 				_radialMenu.ShowMenu(menuItems, anchor);
 			});
+		}
+
+		internal static List<string> BuildOrderedLayouts(List<string> sanitizedLoop, string? currentLayoutName) {
+			var ordered = new List<string>(sanitizedLoop.Count);
+			int curIdx = currentLayoutName != null
+				? sanitizedLoop.FindIndex(l => string.Equals(l, currentLayoutName, StringComparison.OrdinalIgnoreCase))
+				: -1;
+
+			if (curIdx >= 0) {
+				for (int i = 1; i <= sanitizedLoop.Count; i++)
+					ordered.Add(sanitizedLoop[(curIdx + i) % sanitizedLoop.Count]);
+			} else {
+				ordered.AddRange(sanitizedLoop);
+			}
+
+			return ordered;
 		}
 
 		private void HandleHotkeyCanceled() {

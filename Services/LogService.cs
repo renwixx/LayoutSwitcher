@@ -2,13 +2,20 @@ using System.IO;
 
 namespace Switcher.Services {
 	public static class LogService {
-		private const long MaxLogBytes = 1024 * 1024;
+		private const long DefaultMaxLogBytes = 1024 * 1024;
 		private static readonly Lock WriteLock = new();
 
-		public static string LogDirectory => Path.Combine(
-			Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-			"Switcher"
-		);
+		internal static string? DefaultLogDirectoryOverride { get; set; }
+		internal static AsyncLocal<string?> ScopedLogDirectory { get; } = new();
+		internal static AsyncLocal<long?> ScopedMaxLogBytes { get; } = new();
+
+		public static string LogDirectory =>
+			ScopedLogDirectory.Value
+			?? DefaultLogDirectoryOverride
+			?? Path.Combine(
+				Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+				"Switcher"
+			);
 
 		public static string LogFilePath => Path.Combine(LogDirectory, "log.txt");
 
@@ -23,19 +30,23 @@ namespace Switcher.Services {
 
 		private static void Write(string level, string message) {
 			try {
-				lock (WriteLock) {
-					Directory.CreateDirectory(LogDirectory);
+				string logDir = LogDirectory;
+				string logPath = Path.Combine(logDir, "log.txt");
+				long maxBytes = ScopedMaxLogBytes.Value ?? DefaultMaxLogBytes;
 
-					if (File.Exists(LogFilePath)) {
-						var info = new FileInfo(LogFilePath);
-						if (info.Length >= MaxLogBytes) {
-							string oldPath = Path.Combine(LogDirectory, "log.old.txt");
-							File.Move(LogFilePath, oldPath, overwrite: true);
+				lock (WriteLock) {
+					Directory.CreateDirectory(logDir);
+
+					if (File.Exists(logPath)) {
+						var info = new FileInfo(logPath);
+						if (info.Length >= maxBytes) {
+							string oldPath = Path.Combine(logDir, "log.old.txt");
+							File.Move(logPath, oldPath, overwrite: true);
 						}
 					}
 
 					string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{level}] {message}{Environment.NewLine}";
-					File.AppendAllText(LogFilePath, line);
+					File.AppendAllText(logPath, line);
 				}
 			} catch (Exception) {
 			}

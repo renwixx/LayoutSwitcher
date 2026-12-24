@@ -4,6 +4,13 @@ using System.Runtime.InteropServices;
 using System.Windows.Input;
 
 namespace Switcher.Services {
+	internal interface IKeyboardPlatform {
+		bool IsKeyPhysicallyDown(int vk);
+		void SendMenuMaskKey();
+		(string? Hotkey, string? LanguageHotkey) ReadWindowsLayoutToggleSettings();
+		Task DelayAsync(TimeSpan delay, CancellationToken token);
+	}
+
 	public sealed class KeyboardHookService : IDisposable {
 		// Unique marker embedded in dwExtraInfo of Switcher's own SendInput calls so the hook
 		// ignores only Switcher-injected keys while still working with AHK / key remappers.
@@ -23,10 +30,11 @@ namespace Switcher.Services {
 		public event Action<int>? HookInstallFailed;
 
 		private readonly Lock _stateLock = new();
+		private readonly IKeyboardPlatform _platform;
 		private readonly LowLevelKeyboardProc _proc;
-		private readonly ManualResetEventSlim _threadReady = new(false);
-		private readonly Thread _hookThread;
-		private readonly Timer _watchdogTimer;
+		private readonly ManualResetEventSlim? _threadReady;
+		private readonly Thread? _hookThread;
+		private readonly Timer? _watchdogTimer;
 
 		private IntPtr _hookId = IntPtr.Zero;
 		private uint _hookThreadId;
@@ -68,8 +76,17 @@ namespace Switcher.Services {
 			}
 		}
 
-		public KeyboardHookService() {
+		public KeyboardHookService() : this(Win32KeyboardPlatform.Instance, installHook: true) {
+		}
+
+		internal KeyboardHookService(IKeyboardPlatform platform, bool installHook = false) {
+			_platform = platform;
 			_proc = HookCallback;
+
+			if (!installHook)
+				return;
+
+			_threadReady = new ManualResetEventSlim(false);
 			_hookThread = new Thread(HookThreadLoop) {
 				Name = "KeyboardHookThread",
 				IsBackground = true,
@@ -88,7 +105,7 @@ namespace Switcher.Services {
 			_hookThreadId = GetCurrentThreadId();
 
 			InstallHookOnCurrentThread();
-			_threadReady.Set();
+			_threadReady?.Set();
 
 			while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0) {
 				if (msg.message == WM_APP_REINSTALL) {
@@ -235,7 +252,7 @@ namespace Switcher.Services {
 							return;
 
 						StatusUpdated?.Invoke($"Listening... ({i})");
-						await Task.Delay(TimeSpan.FromSeconds(1), token);
+						await _platform.DelayAsync(TimeSpan.FromSeconds(1), token);
 					}
 
 					int? capturedSingle = null;
@@ -296,14 +313,14 @@ namespace Switcher.Services {
 			if (_isHotkeyHeld || _isCapturing)
 				return;
 
-			_pressedKeys.RemoveWhere(vk => vk != currentVk && (GetAsyncKeyState(vk) & 0x8000) == 0);
-			_eatenKeys.RemoveWhere(vk => vk != currentVk && (GetAsyncKeyState(vk) & 0x8000) == 0);
-			_suppressedUntilUp.RemoveWhere(vk => vk != currentVk && (GetAsyncKeyState(vk) & 0x8000) == 0);
+			_pressedKeys.RemoveWhere(vk => vk != currentVk && !_platform.IsKeyPhysicallyDown(vk));
+			_eatenKeys.RemoveWhere(vk => vk != currentVk && !_platform.IsKeyPhysicallyDown(vk));
+			_suppressedUntilUp.RemoveWhere(vk => vk != currentVk && !_platform.IsKeyPhysicallyDown(vk));
 		}
 
 		private void MoveStillHeldEatenKeysToSuppressedLocked() {
 			foreach (int vk in _eatenKeys) {
-				if (!IsModifierKey(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0)
+				if (!IsModifierKey(vk) && _platform.IsKeyPhysicallyDown(vk))
 					_suppressedUntilUp.Add(vk);
 			}
 			_eatenKeys.Clear();
@@ -314,13 +331,19 @@ namespace Switcher.Services {
 				return CallNextHookEx(_hookId, nCode, wParam, lParam);
 
 			var hookStruct = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+			bool eatKey = ProcessKeyEvent(nCode, (int)wParam, (int)hookStruct.vkCode, hookStruct.dwExtraInfo);
+			return eatKey ? (IntPtr)1 : CallNextHookEx(_hookId, nCode, wParam, lParam);
+		}
 
-			if (hookStruct.dwExtraInfo == NativeInputMarker)
-				return CallNextHookEx(_hookId, nCode, wParam, lParam);
+		internal bool ProcessKeyEvent(int nCode, int msg, int vkCode, IntPtr dwExtraInfo) {
+			if (nCode < 0)
+				return false;
 
-			int vkCode = (int)hookStruct.vkCode;
-			bool isKeyDown = wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN;
-			bool isKeyUp = wParam == (IntPtr)WM_KEYUP || wParam == (IntPtr)WM_SYSKEYUP;
+			if (dwExtraInfo == NativeInputMarker)
+				return false;
+
+			bool isKeyDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+			bool isKeyUp = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
 			bool eatKey = false;
 			bool sendMenuMask = false;
@@ -437,7 +460,7 @@ namespace Switcher.Services {
 
 			// Fire all side effects outside _stateLock to prevent lock inversion / re-entrancy.
 			if (sendMenuMask)
-				SendMenuMaskKey();
+				_platform.SendMenuMaskKey();
 
 			if (displayUpdate != null)
 				DisplayUpdated?.Invoke(displayUpdate);
@@ -464,7 +487,7 @@ namespace Switcher.Services {
 			if (fireHotkeyCanceled)
 				HotkeyCanceled?.Invoke();
 
-			return eatKey ? (IntPtr)1 : CallNextHookEx(_hookId, nCode, wParam, lParam);
+			return eatKey;
 		}
 
 		private bool IsHotkeyStillHeldLocked() {
@@ -571,31 +594,26 @@ namespace Switcher.Services {
 		}
 
 		public static bool IsWindowsLayoutHotkey(List<int> keys) {
+			var (hotkeyStr, langHotkeyStr) = Win32KeyboardPlatform.Instance.ReadWindowsLayoutToggleSettings();
+			return IsWindowsLayoutHotkey(keys, hotkeyStr, langHotkeyStr);
+		}
+
+		internal static bool IsWindowsLayoutHotkey(List<int>? keys, string? hotkeyStr, string? langHotkeyStr) {
 			if (keys == null || keys.Count == 0)
 				return false;
 
 			var normalized = keys.Select(NormalizeKey).ToHashSet();
 
-			try {
-				using var key = Registry.CurrentUser.OpenSubKey(@"Keyboard Layout\Toggle");
-				if (key != null) {
-					string? hotkeyStr = key.GetValue("Hotkey") as string;
-					string? langHotkeyStr = key.GetValue("Language Hotkey") as string;
+			bool isAltShift = hotkeyStr == "1" || langHotkeyStr == "1";
+			bool isCtrlShift = hotkeyStr == "2" || langHotkeyStr == "2";
+			bool isTilde = hotkeyStr == "4" || langHotkeyStr == "4";
 
-					bool isAltShift = hotkeyStr == "1" || langHotkeyStr == "1";
-					bool isCtrlShift = hotkeyStr == "2" || langHotkeyStr == "2";
-					bool isTilde = hotkeyStr == "4" || langHotkeyStr == "4";
-
-					if (isAltShift && normalized.SetEquals([0x12, 0x10]))
-						return true;
-					if (isCtrlShift && normalized.SetEquals([0x11, 0x10]))
-						return true;
-					if (isTilde && normalized.SetEquals([0xC0]))
-						return true;
-				}
-			} catch (Exception ex) {
-				LogService.Warn($"Failed to read Windows layout toggle registry key: {ex.Message}");
-			}
+			if (isAltShift && normalized.SetEquals([0x12, 0x10]))
+				return true;
+			if (isCtrlShift && normalized.SetEquals([0x11, 0x10]))
+				return true;
+			if (isTilde && normalized.SetEquals([0xC0]))
+				return true;
 
 			if (normalized.SetEquals([0x5B, 0x20]) || normalized.SetEquals([0x5C, 0x20]))
 				return true;
@@ -623,15 +641,37 @@ namespace Switcher.Services {
 				return;
 
 			_disposed = true;
-			_watchdogTimer.Dispose();
+			_watchdogTimer?.Dispose();
 			StopCapturing();
 
-			if (_hookThreadId != 0) {
+			if (_hookThreadId != 0 && _hookThread != null) {
 				PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
 				_hookThread.Join(TimeSpan.FromMilliseconds(500));
 			}
 
-			_threadReady.Dispose();
+			_threadReady?.Dispose();
+		}
+
+		private sealed class Win32KeyboardPlatform : IKeyboardPlatform {
+			public static readonly Win32KeyboardPlatform Instance = new();
+
+			public bool IsKeyPhysicallyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+			public void SendMenuMaskKey() => KeyboardHookService.SendMenuMaskKey();
+
+			public (string? Hotkey, string? LanguageHotkey) ReadWindowsLayoutToggleSettings() {
+				try {
+					using var key = Registry.CurrentUser.OpenSubKey(@"Keyboard Layout\Toggle");
+					if (key != null)
+						return (key.GetValue("Hotkey") as string, key.GetValue("Language Hotkey") as string);
+				} catch (Exception ex) {
+					LogService.Warn($"Failed to read Windows layout toggle registry key: {ex.Message}");
+				}
+
+				return (null, null);
+			}
+
+			public Task DelayAsync(TimeSpan delay, CancellationToken token) => Task.Delay(delay, token);
 		}
 
 		// Injects an unassigned virtual key (0xE8) while Win/Alt is held so Windows does not

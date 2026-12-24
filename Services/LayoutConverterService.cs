@@ -8,6 +8,12 @@ using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 
 namespace Switcher.Services {
+	internal interface ISystemLayoutProvider {
+		IntPtr[] GetInstalledHkls();
+		(Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase) ExtractHklCharacterMap(IntPtr hkl);
+		string? ResolveLayoutVariantName(IntPtr hkl, ushort langId);
+	}
+
 	public class CompiledLayout {
 		public string Name { get; set; } = "";
 		public string DisplayCode { get; set; } = "";
@@ -82,16 +88,22 @@ namespace Switcher.Services {
 		private readonly List<string> _loadWarnings = [];
 		private CompiledLayout _baseLayout = new();
 
+		private readonly ISystemLayoutProvider _systemLayoutProvider;
+
 		public IEnumerable<string> AvailableLayouts => _compiledLayouts.Keys;
 		public string BaseLayoutName => _baseLayout.Name;
 		public IReadOnlyList<string> LoadWarnings => _loadWarnings;
 
 		public LayoutConverterService(bool loadSystemLayouts = true, string? layoutsPath = null) {
+			_systemLayoutProvider = Win32SystemLayoutProvider.Instance;
 			LoadAndCompileLayouts(loadSystemLayouts, layoutsPath);
 		}
 
-		internal LayoutConverterService(List<LayoutDefinition> definitions) {
+		internal LayoutConverterService(List<LayoutDefinition> definitions, ISystemLayoutProvider? systemLayoutProvider = null) {
+			_systemLayoutProvider = systemLayoutProvider ?? Win32SystemLayoutProvider.Instance;
 			Compile(definitions);
+			if (systemLayoutProvider != null)
+				OverlayInstalledWindowsLayouts();
 		}
 
 		public string GetDisplayCode(string layoutName) {
@@ -274,19 +286,17 @@ namespace Switcher.Services {
 		// so non-standard variants (Dvorak, Colemak, Russian Typewriter, Ukrainian Legacy, etc.) work automatically.
 		private void OverlayInstalledWindowsLayouts() {
 			try {
-				int count = GetKeyboardLayoutList(0, null);
-				if (count <= 0)
+				IntPtr[] hkls = _systemLayoutProvider.GetInstalledHkls();
+				if (hkls.Length == 0)
 					return;
 
-				var hkls = new IntPtr[count];
-				int fetched = GetKeyboardLayoutList(count, hkls);
 				var boundLayouts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-				for (int i = 0; i < fetched; i++) {
+				for (int i = 0; i < hkls.Length; i++) {
 					IntPtr hkl = hkls[i];
 					ushort langId = (ushort)(hkl.ToInt64() & 0xFFFF);
 
-					var (baseToLayout, layoutToBase) = ExtractHklCharacterMap(hkl);
+					var (baseToLayout, layoutToBase) = _systemLayoutProvider.ExtractHklCharacterMap(hkl);
 					if (baseToLayout.Count < 20)
 						continue;
 
@@ -357,7 +367,7 @@ namespace Switcher.Services {
 			if (!_compiledLayouts.ContainsKey(baseName))
 				return (baseName, displayCode);
 
-			string? variant = ResolveLayoutVariantName(hkl, langId);
+			string? variant = _systemLayoutProvider.ResolveLayoutVariantName(hkl, langId);
 			string candidate = !string.IsNullOrWhiteSpace(variant)
 				? $"{baseName} ({variant.ToLowerInvariant()})"
 				: $"{baseName} ({((hkl.ToInt64() >> 16) & 0xFFFF):x4})";
@@ -798,6 +808,26 @@ namespace Switcher.Services {
 			} catch (Exception ex) {
 				LogService.Error("Failed to save default layouts.yaml", ex);
 			}
+		}
+
+		private sealed class Win32SystemLayoutProvider : ISystemLayoutProvider {
+			public static readonly Win32SystemLayoutProvider Instance = new();
+
+			public IntPtr[] GetInstalledHkls() {
+				int count = GetKeyboardLayoutList(0, null);
+				if (count <= 0)
+					return [];
+
+				var hkls = new IntPtr[count];
+				int fetched = GetKeyboardLayoutList(count, hkls);
+				return fetched == count ? hkls : hkls[..fetched];
+			}
+
+			public (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase) ExtractHklCharacterMap(IntPtr hkl) =>
+				LayoutConverterService.ExtractHklCharacterMap(hkl);
+
+			public string? ResolveLayoutVariantName(IntPtr hkl, ushort langId) =>
+				LayoutConverterService.ResolveLayoutVariantName(hkl, langId);
 		}
 
 		private const byte VK_SHIFT = 0x10;

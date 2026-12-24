@@ -103,7 +103,7 @@ namespace Switcher {
 			Close();
 		}
 
-		private static bool ItemsEqual(List<RadialMenuItem> a, List<RadialMenuItem> b) {
+		internal static bool ItemsEqual(List<RadialMenuItem> a, List<RadialMenuItem> b) {
 			if (a.Count != b.Count)
 				return false;
 
@@ -316,15 +316,39 @@ namespace Switcher {
 
 			var dpi = VisualTreeHelper.GetDpi(this);
 			double scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
-			double distance = double.Hypot(dx, dy) / scaleX;
+			int index = ComputeSliceIndexFromRay(dx, dy, scaleX, _innerRadius, count, out bool insideDeadZone);
 
-			if (distance < _innerRadius) {
+			if (insideDeadZone) {
 				if (_hasLeftCenter)
 					ClearSelection();
 				return;
 			}
 
 			_hasLeftCenter = true;
+			HighlightSlice(index);
+		}
+
+		internal static int ComputeSliceIndexFromRay(
+			double dx,
+			double dy,
+			double scaleX,
+			double innerRadius,
+			int count,
+			out bool insideDeadZone
+		) {
+			if (count <= 0) {
+				insideDeadZone = true;
+				return -1;
+			}
+
+			double effectiveScale = scaleX > 0 ? scaleX : 1.0;
+			double distance = double.Hypot(dx, dy) / effectiveScale;
+			if (distance < innerRadius) {
+				insideDeadZone = true;
+				return -1;
+			}
+
+			insideDeadZone = false;
 
 			// Ray angle from menu center to cursor (0 deg = top, clockwise)
 			double angle = Math.Atan2(dy, dx) * 180.0 / Math.PI + 90.0;
@@ -336,7 +360,7 @@ namespace Switcher {
 			if (index >= count)
 				index = count - 1;
 
-			HighlightSlice(index);
+			return index;
 		}
 
 		private void ClearSelection() {
@@ -355,12 +379,15 @@ namespace Switcher {
 				return;
 
 			_hasLeftCenter = false;
+			HighlightSlice(ComputeNextItemIndex(_lastHighlightIndex, count));
+		}
 
-			int nextIndex = _lastHighlightIndex + 1;
-			if (nextIndex >= count)
-				nextIndex = 0;
+		internal static int ComputeNextItemIndex(int currentIndex, int count) {
+			if (count <= 0)
+				return -1;
 
-			HighlightSlice(nextIndex);
+			int nextIndex = currentIndex + 1;
+			return nextIndex >= count || nextIndex < 0 ? 0 : nextIndex;
 		}
 
 		private void HighlightSlice(int index) {

@@ -13,9 +13,12 @@ namespace Switcher.Services {
 			"config.yaml"
 		);
 
-		public static AppConfig Load(out string? warning, string? filePath = null) {
+		public static AppConfig Load(out string? warning, string? filePath = null) =>
+			Load(out warning, filePath, AppDataConfigPath, LocalConfigPath);
+
+		internal static AppConfig Load(out string? warning, string? filePath, string appDataPath, string localPath) {
 			warning = null;
-			string path = ResolveLoadPath(filePath);
+			string path = ResolveLoadPath(filePath, appDataPath, localPath);
 
 			if (!File.Exists(path))
 				return Normalize(new AppConfig());
@@ -41,6 +44,7 @@ namespace Switcher.Services {
 
 		public static bool Save(AppConfig config, string? filePath = null) {
 			string targetPath = filePath ?? AppDataConfigPath;
+			string tmpPath = targetPath + ".tmp";
 			try {
 				var serializer = new SerializerBuilder()
 					.WithNamingConvention(CamelCaseNamingConvention.Instance)
@@ -53,38 +57,44 @@ namespace Switcher.Services {
 				if (!string.IsNullOrEmpty(dir))
 					Directory.CreateDirectory(dir);
 
-				string tmpPath = targetPath + ".tmp";
 				File.WriteAllText(tmpPath, yamlContent);
 				File.Move(tmpPath, targetPath, overwrite: true);
 				return true;
 			} catch (Exception ex) {
+				try {
+					if (File.Exists(tmpPath))
+						File.Delete(tmpPath);
+				} catch (Exception) {
+				}
+
 				LogService.Error($"Failed to save config to {targetPath}", ex);
 				return false;
 			}
 		}
 
-		private static string ResolveLoadPath(string? filePath) {
+		internal static string ResolveLoadPath(string? filePath, string appDataPath, string localPath) {
 			if (filePath != null)
 				return filePath;
 
-			if (File.Exists(AppDataConfigPath))
-				return AppDataConfigPath;
+			if (File.Exists(appDataPath))
+				return appDataPath;
 
 			// Migrate legacy config stored next to the executable into %AppData%\Switcher
-			if (File.Exists(LocalConfigPath)) {
+			if (File.Exists(localPath)) {
 				try {
-					string dir = Path.GetDirectoryName(AppDataConfigPath)!;
-					Directory.CreateDirectory(dir);
-					File.Copy(LocalConfigPath, AppDataConfigPath, overwrite: false);
-					LogService.Info($"Migrated config from {LocalConfigPath} to {AppDataConfigPath}");
-					return AppDataConfigPath;
+					string? dir = Path.GetDirectoryName(appDataPath);
+					if (!string.IsNullOrEmpty(dir))
+						Directory.CreateDirectory(dir);
+					File.Copy(localPath, appDataPath, overwrite: false);
+					LogService.Info($"Migrated config from {localPath} to {appDataPath}");
+					return appDataPath;
 				} catch (Exception ex) {
 					LogService.Error("Failed to migrate local config to AppData", ex);
-					return LocalConfigPath;
+					return localPath;
 				}
 			}
 
-			return AppDataConfigPath;
+			return appDataPath;
 		}
 
 		private static void BackupCorruptFile(string path) {

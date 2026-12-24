@@ -21,60 +21,64 @@ namespace Switcher.Services {
 		Failed
 	}
 
-	public class TextSwitchService(LayoutConverterService layoutConverter) {
-		private enum UiaSelectionState {
-			Unknown,
-			HasSelection,
-			ConfirmedEmpty
-		}
+	internal enum UiaSelectionState {
+		Unknown,
+		HasSelection,
+		ConfirmedEmpty
+	}
 
-		private static readonly bool IsCurrentProcessElevated = CheckCurrentProcessElevated();
+	internal interface ITextSwitchPlatform {
+		bool IsCurrentProcessElevated { get; }
+		int ModifierReleaseTimeoutMs { get; }
+		bool IsModifierPressed();
+		IntPtr GetForegroundWindow();
+		IntPtr GetFocusedOrForegroundWindow(out uint threadId);
+		uint GetWindowProcessId(IntPtr hwnd);
+		string? GetProcessName(uint pid);
+		bool? TryIsProcessElevated(uint pid);
+		IntPtr GetKeyboardLayout(uint threadId);
+		IntPtr[] GetKeyboardLayoutList();
+		bool PostInputLangChangeRequest(IntPtr hwnd, IntPtr hkl);
+		bool TryGetCaretScreenPosition(out int screenX, out int screenY);
+		Task<UiaSelectionState> CheckSelectionViaUiaAsync(uint targetPid, int timeoutMs);
+		uint GetClipboardSequenceNumber();
+		IntPtr GetOpenClipboardWindow();
+		void SendCtrlC();
+		void SendCtrlV();
+		void ClearClipboard();
+		bool ClipboardContainsText();
+		string GetClipboardText();
+		void SetClipboardText(string text);
+		object? CaptureClipboardBackup();
+		void RestoreClipboardBackup(object backup);
+		Task DelayAsync(int milliseconds, CancellationToken cancellationToken = default);
+	}
+
+	public class TextSwitchService {
+		private readonly LayoutConverterService _layoutConverter;
+		private readonly ITextSwitchPlatform _platform;
 		private readonly SemaphoreSlim _switchLock = new(1, 1);
 
+		public TextSwitchService(LayoutConverterService layoutConverter)
+			: this(layoutConverter, Win32TextSwitchPlatform.Instance) {
+		}
+
+		internal TextSwitchService(LayoutConverterService layoutConverter, ITextSwitchPlatform platform) {
+			_layoutConverter = layoutConverter;
+			_platform = platform;
+		}
+
 		public string? GetCurrentLayoutName() {
-			IntPtr targetWindow = GetFocusedOrForegroundWindow(out uint threadId);
+			IntPtr targetWindow = _platform.GetFocusedOrForegroundWindow(out uint threadId);
 			if (targetWindow == IntPtr.Zero)
 				return null;
 
-			IntPtr layout = GetKeyboardLayout(threadId);
-			return layoutConverter.GetLayoutNameByHkl(layout);
+			IntPtr layout = _platform.GetKeyboardLayout(threadId);
+			return _layoutConverter.GetLayoutNameByHkl(layout);
 		}
 
-		public bool TryGetCaretScreenPosition(out int screenX, out int screenY) {
-			screenX = 0;
-			screenY = 0;
-
-			IntPtr foreground = GetForegroundWindow();
-			if (foreground == IntPtr.Zero)
-				return false;
-
-			uint threadId = GetWindowThreadProcessId(foreground, out uint pid);
-			var guiInfo = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
-			if (GetGUIThreadInfo(threadId, ref guiInfo) && guiInfo.hwndCaret != IntPtr.Zero) {
-				bool hasSize = guiInfo.rcCaret.right > guiInfo.rcCaret.left || guiInfo.rcCaret.bottom > guiInfo.rcCaret.top;
-				if (hasSize) {
-					var pt = new POINT { X = guiInfo.rcCaret.left, Y = guiInfo.rcCaret.bottom };
-					if (ClientToScreen(guiInfo.hwndCaret, ref pt)) {
-						screenX = pt.X;
-						screenY = pt.Y;
-						return true;
-					}
-				}
-			}
-
-			// Fallback for modern editors (WPF, Edge, Chrome, Electron) that do not expose Win32 caret.
-			try {
-				var task = Task.Run(() => TryGetUiaSelectionPoint(pid));
-				if (task.Wait(80) && task.Result is { } uiaPt) {
-					screenX = uiaPt.X;
-					screenY = uiaPt.Y;
-					return true;
-				}
-			} catch (Exception) {
-			}
-
-			return false;
-		}
+		public bool TryGetCaretScreenPosition(out int screenX, out int screenY) =>
+			_platform.TryGetCaretScreenPosition(out screenX, out screenY);
 
 		public async Task<SwitchOutcome> SwitchToSpecificLayoutAsync(
 			string targetLayoutName,
@@ -88,7 +92,7 @@ namespace Switcher.Services {
 			if (!await _switchLock.WaitAsync(0))
 				return SwitchOutcome.Busy;
 
-			IDataObject? oldClipboardData = null;
+			object? oldClipboardData = null;
 			bool clipboardTouched = false;
 
 			try {
@@ -97,26 +101,26 @@ namespace Switcher.Services {
 					return SwitchOutcome.ModifiersTimeout;
 				}
 
-				IntPtr activeWindow = GetForegroundWindow();
+				IntPtr activeWindow = _platform.GetForegroundWindow();
 				if (activeWindow == IntPtr.Zero)
 					return SwitchOutcome.NoActiveWindow;
 
-				GetWindowThreadProcessId(activeWindow, out uint targetPid);
-				string? processName = GetProcessName(targetPid);
+				uint targetPid = _platform.GetWindowProcessId(activeWindow);
+				string? processName = _platform.GetProcessName(targetPid);
 				if (processName != null && IsProcessExcluded(processName, excludedProcesses)) {
 					LogService.Info($"Skipped switch in excluded process '{processName}'");
 					return SwitchOutcome.ExcludedProcess;
 				}
 
-				bool? targetElevated = TryIsProcessElevated(targetPid);
-				if (targetElevated == true && !IsCurrentProcessElevated) {
+				bool? targetElevated = _platform.TryIsProcessElevated(targetPid);
+				if (targetElevated == true && !_platform.IsCurrentProcessElevated) {
 					LogService.Warn($"Skipped switch: target process '{processName ?? targetPid.ToString()}' is elevated (UIPI)");
 					return SwitchOutcome.ElevatedWindow;
 				}
 
 				// If UI Automation confirms the focused text control has an empty selection,
 				// abort before touching the clipboard or sending Ctrl+C (prevents IDE whole-line copy).
-				var uiaState = await CheckSelectionViaUiaAsync(targetPid, timeoutMs: 150);
+				var uiaState = await _platform.CheckSelectionViaUiaAsync(targetPid, timeoutMs: 150);
 				if (uiaState == UiaSelectionState.ConfirmedEmpty) {
 					LogService.Info("UIA confirmed empty selection; aborting switch");
 					return SwitchOutcome.NoSelection;
@@ -137,12 +141,12 @@ namespace Switcher.Services {
 				}
 				clipboardTouched = true;
 
-				uint seqBefore = GetClipboardSequenceNumber();
-				SendInput((uint)_ctrlC.Length, _ctrlC, Marshal.SizeOf<INPUT>());
+				uint seqBefore = _platform.GetClipboardSequenceNumber();
+				_platform.SendCtrlC();
 
 				bool isChanged = await WaitForClipboardChangeAsync(seqBefore, Math.Clamp(copyTimeoutMs, 100, 5000));
 				if (!isChanged) {
-					if (targetElevated == null && !IsCurrentProcessElevated) {
+					if (targetElevated == null && !_platform.IsCurrentProcessElevated) {
 						LogService.Warn($"Copy timed out in '{processName ?? targetPid.ToString()}' (window may be elevated)");
 						return SwitchOutcome.ElevatedWindow;
 					}
@@ -154,7 +158,7 @@ namespace Switcher.Services {
 				if (string.IsNullOrEmpty(selectedText))
 					return SwitchOutcome.NoSelection;
 
-				string convertedText = layoutConverter.ConvertToTarget(
+				string convertedText = _layoutConverter.ConvertToTarget(
 					selectedText,
 					targetLayoutName,
 					out ushort targetLangId,
@@ -169,9 +173,9 @@ namespace Switcher.Services {
 				await SetClipboardTextWithRetryAsync(convertedText);
 
 				var pasteSw = Stopwatch.StartNew();
-				SendInput((uint)_ctrlV.Length, _ctrlV, Marshal.SizeOf<INPUT>());
+				_platform.SendCtrlV();
 
-				await Task.Delay(60);
+				await _platform.DelayAsync(60);
 				await WaitForClipboardUnlockedAsync(maxWaitMs: 120);
 
 				if (changeLanguage && (targetHkl != IntPtr.Zero || targetLangId != 0))
@@ -179,7 +183,7 @@ namespace Switcher.Services {
 
 				int remainingDelay = Math.Clamp(pasteRestoreDelayMs, 50, 3000) - (int)pasteSw.ElapsedMilliseconds;
 				if (remainingDelay > 0)
-					await Task.Delay(remainingDelay);
+					await _platform.DelayAsync(remainingDelay);
 
 				return SwitchOutcome.Switched;
 			} catch (Exception ex) {
@@ -188,13 +192,13 @@ namespace Switcher.Services {
 			} finally {
 				if (clipboardTouched && oldClipboardData != null) {
 					await WaitForClipboardUnlockedAsync(maxWaitMs: 100);
-					await SetClipboardDataObjectWithRetryAsync(oldClipboardData);
+					await RestoreClipboardWithRetryAsync(oldClipboardData);
 				}
 				_switchLock.Release();
 			}
 		}
 
-		private static bool IsProcessExcluded(string processName, IEnumerable<string>? excludedProcesses) {
+		internal static bool IsProcessExcluded(string processName, IEnumerable<string>? excludedProcesses) {
 			if (excludedProcesses == null)
 				return false;
 
@@ -205,150 +209,14 @@ namespace Switcher.Services {
 			return false;
 		}
 
-		private static string? GetProcessName(uint pid) {
-			if (pid == 0)
-				return null;
-
-			IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-			if (hProc == IntPtr.Zero)
-				return null;
-
-			try {
-				var sb = new StringBuilder(512);
-				uint size = (uint)sb.Capacity;
-				if (QueryFullProcessImageName(hProc, 0, sb, ref size) && size > 0)
-					return Path.GetFileNameWithoutExtension(sb.ToString()).ToLowerInvariant();
-			} finally {
-				CloseHandle(hProc);
-			}
-
-			return null;
-		}
-
-		private static bool CheckCurrentProcessElevated() {
-			try {
-				using var identity = WindowsIdentity.GetCurrent();
-				var principal = new WindowsPrincipal(identity);
-				return principal.IsInRole(WindowsBuiltInRole.Administrator);
-			} catch (Exception) {
-				return false;
-			}
-		}
-
-		private static bool? TryIsProcessElevated(uint pid) {
-			if (pid == 0 || pid == (uint)Environment.ProcessId)
-				return IsCurrentProcessElevated;
-
-			IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-			if (hProc == IntPtr.Zero)
-				return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED ? null : false;
-
-			try {
-				if (!OpenProcessToken(hProc, TOKEN_QUERY, out IntPtr hToken))
-					return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED ? null : false;
-
-				try {
-					int size = Marshal.SizeOf<TOKEN_ELEVATION>();
-					IntPtr buffer = Marshal.AllocHGlobal(size);
-					try {
-						if (GetTokenInformation(hToken, TokenElevationClass, buffer, size, out _)) {
-							var elevation = Marshal.PtrToStructure<TOKEN_ELEVATION>(buffer);
-							return elevation.TokenIsElevated != 0;
-						}
-					} finally {
-						Marshal.FreeHGlobal(buffer);
-					}
-				} finally {
-					CloseHandle(hToken);
-				}
-			} finally {
-				CloseHandle(hProc);
-			}
-
-			return null;
-		}
-
-		private static async Task<UiaSelectionState> CheckSelectionViaUiaAsync(uint targetPid, int timeoutMs) {
-			try {
-				var checkTask = Task.Run(() => QueryUiaSelectionState(targetPid));
-				var completed = await Task.WhenAny(checkTask, Task.Delay(timeoutMs));
-				if (completed == checkTask)
-					return await checkTask;
-			} catch (Exception) {
-			}
-
-			return UiaSelectionState.Unknown;
-		}
-
-		private static UiaSelectionState QueryUiaSelectionState(uint targetPid) {
-			try {
-				var focused = AutomationElement.FocusedElement;
-				if (focused == null)
-					return UiaSelectionState.Unknown;
-
-				if (targetPid != 0 && focused.Current.ProcessId != (int)targetPid)
-					return UiaSelectionState.Unknown;
-
-				if (!focused.TryGetCurrentPattern(TextPattern.Pattern, out object patternObj) ||
-					patternObj is not TextPattern textPattern) {
-					return UiaSelectionState.Unknown;
-				}
-
-				if (textPattern.SupportedTextSelection == SupportedTextSelection.None)
-					return UiaSelectionState.ConfirmedEmpty;
-
-				var ranges = textPattern.GetSelection();
-				if (ranges == null || ranges.Length == 0)
-					return UiaSelectionState.ConfirmedEmpty;
-
-				foreach (var range in ranges) {
-					if (!string.IsNullOrEmpty(range.GetText(1)))
-						return UiaSelectionState.HasSelection;
-				}
-
-				return UiaSelectionState.ConfirmedEmpty;
-			} catch (Exception) {
-				return UiaSelectionState.Unknown;
-			}
-		}
-
-		private static POINT? TryGetUiaSelectionPoint(uint targetPid) {
-			try {
-				var focused = AutomationElement.FocusedElement;
-				if (focused == null)
-					return null;
-
-				if (targetPid != 0 && focused.Current.ProcessId != (int)targetPid)
-					return null;
-
-				if (focused.TryGetCurrentPattern(TextPattern.Pattern, out object patternObj) &&
-					patternObj is TextPattern textPattern) {
-					var ranges = textPattern.GetSelection();
-					if (ranges is { Length: > 0 }) {
-						var rects = ranges[0].GetBoundingRectangles();
-						if (rects is { Length: > 0 } && !rects[0].IsEmpty) {
-							var r = rects[0];
-							return new POINT {
-								X = (int)Math.Round(r.Left + r.Width / 2),
-								Y = (int)Math.Round(r.Bottom)
-							};
-						}
-					}
-				}
-			} catch (Exception) {
-			}
-
-			return null;
-		}
-
-		private static async Task<bool> WaitForClipboardChangeAsync(uint initialSeq, int timeoutMs) {
+		private async Task<bool> WaitForClipboardChangeAsync(uint initialSeq, int timeoutMs) {
 			int elapsed = 0;
 			const int stepMs = 10;
 			while (elapsed < timeoutMs) {
-				await Task.Delay(stepMs);
+				await _platform.DelayAsync(stepMs);
 				elapsed += stepMs;
-				if (GetClipboardSequenceNumber() != initialSeq) {
-					await Task.Delay(10);
+				if (_platform.GetClipboardSequenceNumber() != initialSeq) {
+					await _platform.DelayAsync(10);
 					return true;
 				}
 			}
@@ -356,138 +224,92 @@ namespace Switcher.Services {
 			return false;
 		}
 
-		private static async Task WaitForClipboardUnlockedAsync(int maxWaitMs) {
+		private async Task WaitForClipboardUnlockedAsync(int maxWaitMs) {
 			int elapsed = 0;
 			const int stepMs = 10;
-			while (elapsed < maxWaitMs && GetOpenClipboardWindow() != IntPtr.Zero) {
-				await Task.Delay(stepMs);
+			while (elapsed < maxWaitMs && _platform.GetOpenClipboardWindow() != IntPtr.Zero) {
+				await _platform.DelayAsync(stepMs);
 				elapsed += stepMs;
 			}
 		}
 
-		private static async Task<bool> WaitUntilModifiersReleasedAsync() {
-			using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-			try {
-				while (IsModifierPressed()) {
-					if (cts.Token.IsCancellationRequested)
-						return false;
-					await Task.Delay(10, cts.Token);
-				}
-				return true;
-			} catch (TaskCanceledException) {
-				return !IsModifierPressed();
+		private async Task<bool> WaitUntilModifiersReleasedAsync() {
+			int timeoutMs = _platform.ModifierReleaseTimeoutMs;
+			int elapsed = 0;
+			const int stepMs = 10;
+			while (_platform.IsModifierPressed()) {
+				if (elapsed >= timeoutMs)
+					return false;
+
+				await _platform.DelayAsync(stepMs);
+				elapsed += stepMs;
 			}
+
+			return true;
 		}
 
-		private static async Task<bool> ClearClipboardWithRetryAsync(int retries = 5, int delayMs = 20) {
+		private async Task<bool> ClearClipboardWithRetryAsync(int retries = 5, int delayMs = 20) {
 			for (int i = 0; i < retries; i++) {
 				try {
-					Clipboard.Clear();
+					_platform.ClearClipboard();
 					return true;
 				} catch (Exception) {
 					if (i < retries - 1)
-						await Task.Delay(delayMs);
+						await _platform.DelayAsync(delayMs);
 				}
 			}
 			return false;
 		}
 
-		private static async Task<string> GetClipboardTextWithRetryAsync(int retries = 5, int delayMs = 20) {
+		private async Task<string> GetClipboardTextWithRetryAsync(int retries = 5, int delayMs = 20) {
 			for (int i = 0; i < retries; i++) {
 				try {
-					if (Clipboard.ContainsText())
-						return Clipboard.GetText();
+					if (_platform.ClipboardContainsText())
+						return _platform.GetClipboardText();
 				} catch (Exception) {
 				}
 
 				if (i < retries - 1)
-					await Task.Delay(delayMs);
+					await _platform.DelayAsync(delayMs);
 			}
 
 			return "";
 		}
 
-		private static void ApplyClipboardHistoryExclusion(DataObject data) {
-			// Windows expects raw 4-byte DWORDs for Cloud Clipboard / Clipboard History exclusion formats.
-			data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(BitConverter.GetBytes(1)));
-			data.SetData("CanIncludeInClipboardHistory", new MemoryStream(BitConverter.GetBytes(0)));
-			data.SetData("CanUploadToCloudClipboard", new MemoryStream(BitConverter.GetBytes(0)));
-		}
-
-		private static async Task SetClipboardTextWithRetryAsync(string text, int retries = 5, int delayMs = 20) {
+		private async Task SetClipboardTextWithRetryAsync(string text, int retries = 5, int delayMs = 20) {
 			for (int i = 0; i < retries; i++) {
 				try {
-					var data = new DataObject();
-					data.SetText(text);
-					ApplyClipboardHistoryExclusion(data);
-					Clipboard.SetDataObject(data, false);
+					_platform.SetClipboardText(text);
 					return;
 				} catch (Exception) {
 					if (i == retries - 1)
 						throw;
-					await Task.Delay(delayMs);
+					await _platform.DelayAsync(delayMs);
 				}
 			}
 		}
 
-		private static readonly HashSet<string> ClipboardMetaFormats = new(StringComparer.OrdinalIgnoreCase) {
-			"ExcludeClipboardContentFromMonitorProcessing",
-			"CanIncludeInClipboardHistory",
-			"CanUploadToCloudClipboard"
-		};
-
-		private static async Task<(bool Success, IDataObject? Backup)> TryBackupClipboardAsync(int retries = 5, int delayMs = 20) {
+		private async Task<(bool Success, object? Backup)> TryBackupClipboardAsync(int retries = 5, int delayMs = 20) {
 			for (int i = 0; i < retries; i++) {
 				try {
-					var current = Clipboard.GetDataObject();
-					if (current == null)
-						return (true, null);
-
-					var formats = current.GetFormats(false);
-					if (formats == null || formats.Length == 0)
-						return (true, null);
-
-					var backup = new DataObject();
-					int copiedCount = 0;
-
-					foreach (var format in formats) {
-						if (ClipboardMetaFormats.Contains(format))
-							continue;
-
-						try {
-							var data = current.GetData(format, false);
-							if (data != null) {
-								backup.SetData(format, data, false);
-								copiedCount++;
-							}
-						} catch (Exception) {
-						}
-					}
-
-					if (copiedCount == 0) {
-						LogService.Warn("Clipboard contained only unreadable formats; backup skipped");
-						return (true, null);
-					}
-
-					ApplyClipboardHistoryExclusion(backup);
-					return (true, backup);
+					return (true, _platform.CaptureClipboardBackup());
 				} catch (Exception ex) {
 					if (i == retries - 1) {
 						LogService.Warn($"Failed to read clipboard for backup: {ex.Message}");
 						return (false, null);
 					}
 
-					await Task.Delay(delayMs);
+					await _platform.DelayAsync(delayMs);
 				}
 			}
 
 			return (false, null);
 		}
 
-		private static async Task SetClipboardDataObjectWithRetryAsync(IDataObject data, int retries = 5, int delayMs = 20) {
+		private async Task RestoreClipboardWithRetryAsync(object data, int retries = 5, int delayMs = 20) {
 			for (int i = 0; i < retries; i++) {
 				try {
-					Clipboard.SetDataObject(data, true);
+					_platform.RestoreClipboardBackup(data);
 					return;
 				} catch (Exception ex) {
 					if (i == retries - 1) {
@@ -495,57 +317,27 @@ namespace Switcher.Services {
 						return;
 					}
 
-					await Task.Delay(delayMs);
+					await _platform.DelayAsync(delayMs);
 				}
 			}
 		}
 
-		private static bool IsModifierPressed() {
-			return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-				(GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
-				(GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
-				(GetAsyncKeyState(0x5B) & 0x8000) != 0 ||
-				(GetAsyncKeyState(0x5C) & 0x8000) != 0;
-		}
-
-		private static IntPtr GetFocusedOrForegroundWindow(out uint threadId) {
-			IntPtr foreground = GetForegroundWindow();
-			if (foreground == IntPtr.Zero) {
-				threadId = 0;
-				return IntPtr.Zero;
-			}
-
-			threadId = GetWindowThreadProcessId(foreground, out _);
-			var guiInfo = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
-			if (GetGUIThreadInfo(threadId, ref guiInfo) && guiInfo.hwndFocus != IntPtr.Zero) {
-				uint focusThread = GetWindowThreadProcessId(guiInfo.hwndFocus, out _);
-				if (focusThread != 0)
-					threadId = focusThread;
-				return guiInfo.hwndFocus;
-			}
-
-			return foreground;
-		}
-
-		private static void ChangeKeyboardLayout(IntPtr hwnd, ushort targetLangId, IntPtr preferredHkl) {
+		internal void ChangeKeyboardLayout(IntPtr hwnd, ushort targetLangId, IntPtr preferredHkl) {
 			IntPtr hkl = preferredHkl != IntPtr.Zero ? preferredHkl : ResolveHkl(targetLangId);
 			if (hkl == IntPtr.Zero)
 				return;
 
-			IntPtr focusHwnd = GetFocusedOrForegroundWindow(out _);
+			IntPtr focusHwnd = _platform.GetFocusedOrForegroundWindow(out _);
 			if (focusHwnd != IntPtr.Zero && focusHwnd != hwnd)
-				PostMessage(focusHwnd, WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, hkl);
+				_platform.PostInputLangChangeRequest(focusHwnd, hkl);
 
-			PostMessage(hwnd, WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, hkl);
+			_platform.PostInputLangChangeRequest(hwnd, hkl);
 		}
 
-		private static IntPtr ResolveHkl(ushort targetLangId) {
-			int count = GetKeyboardLayoutList(0, null);
-			if (count <= 0)
+		internal IntPtr ResolveHkl(ushort targetLangId) {
+			IntPtr[] hkls = _platform.GetKeyboardLayoutList();
+			if (hkls.Length == 0)
 				return IntPtr.Zero;
-
-			var hkls = new IntPtr[count];
-			GetKeyboardLayoutList(count, hkls);
 
 			foreach (var h in hkls) {
 				if ((h.ToInt64() & 0xFFFF) == targetLangId)
@@ -559,6 +351,305 @@ namespace Switcher.Services {
 			}
 
 			return IntPtr.Zero;
+		}
+
+		private sealed class Win32TextSwitchPlatform : ITextSwitchPlatform {
+			public static readonly Win32TextSwitchPlatform Instance = new();
+
+			private static readonly bool CurrentProcessElevated = CheckCurrentProcessElevated();
+
+			private static readonly HashSet<string> ClipboardMetaFormats = new(StringComparer.OrdinalIgnoreCase) {
+				"ExcludeClipboardContentFromMonitorProcessing",
+				"CanIncludeInClipboardHistory",
+				"CanUploadToCloudClipboard"
+			};
+
+			public bool IsCurrentProcessElevated => CurrentProcessElevated;
+			public int ModifierReleaseTimeoutMs => 2000;
+
+			public bool IsModifierPressed() {
+				return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+					(GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+					(GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+					(GetAsyncKeyState(0x5B) & 0x8000) != 0 ||
+					(GetAsyncKeyState(0x5C) & 0x8000) != 0;
+			}
+
+			public IntPtr GetForegroundWindow() => TextSwitchService.GetForegroundWindow();
+
+			public IntPtr GetFocusedOrForegroundWindow(out uint threadId) {
+				IntPtr foreground = TextSwitchService.GetForegroundWindow();
+				if (foreground == IntPtr.Zero) {
+					threadId = 0;
+					return IntPtr.Zero;
+				}
+
+				threadId = GetWindowThreadProcessId(foreground, out _);
+				var guiInfo = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+				if (GetGUIThreadInfo(threadId, ref guiInfo) && guiInfo.hwndFocus != IntPtr.Zero) {
+					uint focusThread = GetWindowThreadProcessId(guiInfo.hwndFocus, out _);
+					if (focusThread != 0)
+						threadId = focusThread;
+					return guiInfo.hwndFocus;
+				}
+
+				return foreground;
+			}
+
+			public uint GetWindowProcessId(IntPtr hwnd) {
+				_ = GetWindowThreadProcessId(hwnd, out uint pid);
+				return pid;
+			}
+
+			public string? GetProcessName(uint pid) {
+				if (pid == 0)
+					return null;
+
+				IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+				if (hProc == IntPtr.Zero)
+					return null;
+
+				try {
+					var sb = new StringBuilder(512);
+					uint size = (uint)sb.Capacity;
+					if (QueryFullProcessImageName(hProc, 0, sb, ref size) && size > 0)
+						return Path.GetFileNameWithoutExtension(sb.ToString()).ToLowerInvariant();
+				} finally {
+					CloseHandle(hProc);
+				}
+
+				return null;
+			}
+
+			public bool? TryIsProcessElevated(uint pid) {
+				if (pid == 0 || pid == (uint)Environment.ProcessId)
+					return CurrentProcessElevated;
+
+				IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+				if (hProc == IntPtr.Zero)
+					return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED ? null : false;
+
+				try {
+					if (!OpenProcessToken(hProc, TOKEN_QUERY, out IntPtr hToken))
+						return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED ? null : false;
+
+					try {
+						int size = Marshal.SizeOf<TOKEN_ELEVATION>();
+						IntPtr buffer = Marshal.AllocHGlobal(size);
+						try {
+							if (GetTokenInformation(hToken, TokenElevationClass, buffer, size, out _)) {
+								var elevation = Marshal.PtrToStructure<TOKEN_ELEVATION>(buffer);
+								return elevation.TokenIsElevated != 0;
+							}
+						} finally {
+							Marshal.FreeHGlobal(buffer);
+						}
+					} finally {
+						CloseHandle(hToken);
+					}
+				} finally {
+					CloseHandle(hProc);
+				}
+
+				return null;
+			}
+
+			public IntPtr GetKeyboardLayout(uint threadId) => TextSwitchService.GetKeyboardLayout(threadId);
+
+			public IntPtr[] GetKeyboardLayoutList() {
+				int count = TextSwitchService.GetKeyboardLayoutList(0, null);
+				if (count <= 0)
+					return [];
+
+				var hkls = new IntPtr[count];
+				int fetched = TextSwitchService.GetKeyboardLayoutList(count, hkls);
+				return fetched == count ? hkls : hkls[..fetched];
+			}
+
+			public bool PostInputLangChangeRequest(IntPtr hwnd, IntPtr hkl) =>
+				PostMessage(hwnd, WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, hkl);
+
+			public bool TryGetCaretScreenPosition(out int screenX, out int screenY) {
+				screenX = 0;
+				screenY = 0;
+
+				IntPtr foreground = TextSwitchService.GetForegroundWindow();
+				if (foreground == IntPtr.Zero)
+					return false;
+
+				uint threadId = GetWindowThreadProcessId(foreground, out uint pid);
+				var guiInfo = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+				if (GetGUIThreadInfo(threadId, ref guiInfo) && guiInfo.hwndCaret != IntPtr.Zero) {
+					bool hasSize = guiInfo.rcCaret.right > guiInfo.rcCaret.left || guiInfo.rcCaret.bottom > guiInfo.rcCaret.top;
+					if (hasSize) {
+						var pt = new POINT { X = guiInfo.rcCaret.left, Y = guiInfo.rcCaret.bottom };
+						if (ClientToScreen(guiInfo.hwndCaret, ref pt)) {
+							screenX = pt.X;
+							screenY = pt.Y;
+							return true;
+						}
+					}
+				}
+
+				// Fallback for modern editors (WPF, Edge, Chrome, Electron) that do not expose Win32 caret.
+				try {
+					var task = Task.Run(() => TryGetUiaSelectionPoint(pid));
+					if (task.Wait(80) && task.Result is { } uiaPt) {
+						screenX = uiaPt.X;
+						screenY = uiaPt.Y;
+						return true;
+					}
+				} catch (Exception) {
+				}
+
+				return false;
+			}
+
+			public async Task<UiaSelectionState> CheckSelectionViaUiaAsync(uint targetPid, int timeoutMs) {
+				try {
+					var checkTask = Task.Run(() => QueryUiaSelectionState(targetPid));
+					var completed = await Task.WhenAny(checkTask, Task.Delay(timeoutMs));
+					if (completed == checkTask)
+						return await checkTask;
+				} catch (Exception) {
+				}
+
+				return UiaSelectionState.Unknown;
+			}
+
+			public uint GetClipboardSequenceNumber() => TextSwitchService.GetClipboardSequenceNumber();
+			public IntPtr GetOpenClipboardWindow() => TextSwitchService.GetOpenClipboardWindow();
+			public void SendCtrlC() => SendInput((uint)_ctrlC.Length, _ctrlC, Marshal.SizeOf<INPUT>());
+			public void SendCtrlV() => SendInput((uint)_ctrlV.Length, _ctrlV, Marshal.SizeOf<INPUT>());
+			public void ClearClipboard() => Clipboard.Clear();
+			public bool ClipboardContainsText() => Clipboard.ContainsText();
+			public string GetClipboardText() => Clipboard.GetText();
+
+			public void SetClipboardText(string text) {
+				var data = new DataObject();
+				data.SetText(text);
+				ApplyClipboardHistoryExclusion(data);
+				Clipboard.SetDataObject(data, false);
+			}
+
+			public object? CaptureClipboardBackup() {
+				var current = Clipboard.GetDataObject();
+				if (current == null)
+					return null;
+
+				var formats = current.GetFormats(false);
+				if (formats == null || formats.Length == 0)
+					return null;
+
+				var backup = new DataObject();
+				int copiedCount = 0;
+
+				foreach (var format in formats) {
+					if (ClipboardMetaFormats.Contains(format))
+						continue;
+
+					try {
+						var data = current.GetData(format, false);
+						if (data != null) {
+							backup.SetData(format, data, false);
+							copiedCount++;
+						}
+					} catch (Exception) {
+					}
+				}
+
+				if (copiedCount == 0) {
+					LogService.Warn("Clipboard contained only unreadable formats; backup skipped");
+					return null;
+				}
+
+				ApplyClipboardHistoryExclusion(backup);
+				return backup;
+			}
+
+			public void RestoreClipboardBackup(object backup) =>
+				Clipboard.SetDataObject((IDataObject)backup, true);
+
+			public Task DelayAsync(int milliseconds, CancellationToken cancellationToken = default) =>
+				Task.Delay(milliseconds, cancellationToken);
+
+			private static void ApplyClipboardHistoryExclusion(DataObject data) {
+				// Windows expects raw 4-byte DWORDs for Cloud Clipboard / Clipboard History exclusion formats.
+				data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(BitConverter.GetBytes(1)));
+				data.SetData("CanIncludeInClipboardHistory", new MemoryStream(BitConverter.GetBytes(0)));
+				data.SetData("CanUploadToCloudClipboard", new MemoryStream(BitConverter.GetBytes(0)));
+			}
+
+			private static bool CheckCurrentProcessElevated() {
+				try {
+					using var identity = WindowsIdentity.GetCurrent();
+					var principal = new WindowsPrincipal(identity);
+					return principal.IsInRole(WindowsBuiltInRole.Administrator);
+				} catch (Exception) {
+					return false;
+				}
+			}
+
+			private static UiaSelectionState QueryUiaSelectionState(uint targetPid) {
+				try {
+					var focused = AutomationElement.FocusedElement;
+					if (focused == null)
+						return UiaSelectionState.Unknown;
+
+					if (targetPid != 0 && focused.Current.ProcessId != (int)targetPid)
+						return UiaSelectionState.Unknown;
+
+					if (!focused.TryGetCurrentPattern(TextPattern.Pattern, out object patternObj) ||
+						patternObj is not TextPattern textPattern) {
+						return UiaSelectionState.Unknown;
+					}
+
+					if (textPattern.SupportedTextSelection == SupportedTextSelection.None)
+						return UiaSelectionState.ConfirmedEmpty;
+
+					var ranges = textPattern.GetSelection();
+					if (ranges == null || ranges.Length == 0)
+						return UiaSelectionState.ConfirmedEmpty;
+
+					foreach (var range in ranges) {
+						if (!string.IsNullOrEmpty(range.GetText(1)))
+							return UiaSelectionState.HasSelection;
+					}
+
+					return UiaSelectionState.ConfirmedEmpty;
+				} catch (Exception) {
+					return UiaSelectionState.Unknown;
+				}
+			}
+
+			private static POINT? TryGetUiaSelectionPoint(uint targetPid) {
+				try {
+					var focused = AutomationElement.FocusedElement;
+					if (focused == null)
+						return null;
+
+					if (targetPid != 0 && focused.Current.ProcessId != (int)targetPid)
+						return null;
+
+					if (focused.TryGetCurrentPattern(TextPattern.Pattern, out object patternObj) &&
+						patternObj is TextPattern textPattern) {
+						var ranges = textPattern.GetSelection();
+						if (ranges is { Length: > 0 }) {
+							var rects = ranges[0].GetBoundingRectangles();
+							if (rects is { Length: > 0 } && !rects[0].IsEmpty) {
+								var r = rects[0];
+								return new POINT {
+									X = (int)Math.Round(r.Left + r.Width / 2),
+									Y = (int)Math.Round(r.Bottom)
+								};
+							}
+						}
+					}
+				} catch (Exception) {
+				}
+
+				return null;
+			}
 		}
 
 		private const byte VK_SHIFT = 0x10;
