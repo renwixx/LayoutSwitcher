@@ -79,11 +79,8 @@ namespace Switcher.Tests.TestSupport {
 			return true;
 		}
 
-		public bool TryGetCaretScreenPosition(out int screenX, out int screenY) {
-			screenX = CaretPosition.X;
-			screenY = CaretPosition.Y;
-			return CaretAvailable;
-		}
+		public Task<(bool Found, int X, int Y)> TryGetCaretScreenPositionAsync() =>
+			Task.FromResult((CaretAvailable, CaretPosition.X, CaretPosition.Y));
 
 		public Task<UiaSelectionState> CheckSelectionViaUiaAsync(uint targetPid, int timeoutMs) {
 			if (CheckSelectionException != null)

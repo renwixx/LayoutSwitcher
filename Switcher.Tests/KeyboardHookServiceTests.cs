@@ -216,15 +216,21 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void GetCurrentBindingText_HotkeyConfigured_ReturnsFormattedString() {
+		public void GetCurrentBindingText_HotkeyConfigured_ReturnsNormalizedStringByDefaultAndRawWhenDistinguishEnabled() {
 			// Given
-			using var service = CreateService(new AppConfig { HotkeyKeys = [VK_LCTRL, VK_Q] }).Service;
+			using var defaultService = CreateService(new AppConfig { HotkeyKeys = [VK_LCTRL, VK_Q] }).Service;
+			using var strictService = CreateService(new AppConfig {
+				HotkeyKeys = [VK_LCTRL, VK_Q],
+				DistinguishLeftRightModifiers = true
+			}).Service;
 
 			// When
-			string? actualText = service.GetCurrentBindingText();
+			string? actualDefault = defaultService.GetCurrentBindingText();
+			string? actualStrict = strictService.GetCurrentBindingText();
 
 			// Then
-			Assert.Equal("LCtrl + Q", actualText);
+			Assert.Equal("Ctrl + Q", actualDefault);
+			Assert.Equal("LCtrl + Q", actualStrict);
 		}
 
 		[Fact]
@@ -912,8 +918,108 @@ namespace Switcher.Tests {
 			Assert.True(actualQDownEaten);
 			Assert.True(actualQUpEaten);
 			Assert.False(actualCtrlUpEaten);
-			Assert.Equal(["LCtrl", "LCtrl + Q"], displays);
-			Assert.Equal([VK_LCTRL, VK_Q], actualCombo);
+			Assert.Equal(["Ctrl", "Ctrl + Q"], displays);
+			Assert.Equal([0x11, VK_Q], actualCombo);
+		}
+
+		[Fact]
+		public void StartCapturing_LeftAndRightSameModifierWithDefaultMode_RejectedAsSingleModifier() {
+			// Given
+			var (service, platform) = CreateService();
+			using var _ = service;
+			platform.DelayHandler = (_, token) => Task.Delay(Timeout.Infinite, token);
+			List<int>? actualCombo = null;
+			List<string> displays = [];
+			service.HotkeyCaptured += c => actualCombo = c;
+			service.DisplayUpdated += d => displays.Add(d);
+			service.StartCapturing(singleKey: false);
+
+			// When: LCtrl + RCtrl pressed and released without DistinguishLeftRightModifiers
+			PressKey(service, platform, VK_LCTRL);
+			PressKey(service, platform, 0xA3);
+			ReleaseKey(service, platform, 0xA3);
+			ReleaseKey(service, platform, VK_LCTRL);
+
+			// Then: collapsed to single generic Ctrl -> rejected and display cleared
+			Assert.Null(actualCombo);
+			Assert.Equal(["Ctrl", ""], displays);
+		}
+
+		[Fact]
+		public void StartCapturing_DistinguishLeftRightEnabled_CapturesDistinctLeftAndRightModifiersAndTriggersOnlyExactSide() {
+			// Given
+			var config = new AppConfig { DistinguishLeftRightModifiers = true };
+			var (service, platform) = CreateService(config);
+			using var _ = service;
+			platform.DelayHandler = (_, token) => Task.Delay(Timeout.Infinite, token);
+			List<int>? actualCombo = null;
+			List<string> displays = [];
+			service.HotkeyCaptured += c => actualCombo = c;
+			service.DisplayUpdated += d => displays.Add(d);
+			service.StartCapturing(singleKey: false);
+
+			// When: capture LCtrl + RCtrl
+			PressKey(service, platform, VK_LCTRL);
+			PressKey(service, platform, 0xA3);
+			ReleaseKey(service, platform, 0xA3);
+			ReleaseKey(service, platform, VK_LCTRL);
+
+			// Then
+			Assert.Equal(["LCtrl", "LCtrl + RCtrl"], displays);
+			Assert.Equal([VK_LCTRL, 0xA3], actualCombo);
+
+			// When: configure LCtrl + Q with DistinguishLeftRightModifiers=true and press RCtrl + Q vs LCtrl + Q
+			config.HotkeyKeys = [VK_LCTRL, VK_Q];
+			config.NavigationKey = 0xA3; // RCtrl does not overlap LCtrl in strict mode
+			service.SetConfig(config);
+			int heldCount = 0;
+			int navCount = 0;
+			service.HotkeyHeldDown += () => heldCount++;
+			service.NavigationHotkeyPressed += () => navCount++;
+
+			Assert.False(service.OverlapsMainHotkey(0xA3));
+			Assert.True(service.OverlapsMainHotkey(VK_LCTRL));
+
+			// RCtrl + Q must NOT trigger LCtrl + Q
+			PressKey(service, platform, 0xA3);
+			PressKey(service, platform, VK_Q);
+			ReleaseKey(service, platform, VK_Q);
+			ReleaseKey(service, platform, 0xA3);
+			Assert.Equal(0, heldCount);
+
+			// LCtrl + Q triggers, and tapping RCtrl navigates while held
+			PressKey(service, platform, VK_LCTRL);
+			PressKey(service, platform, VK_Q);
+			bool actualNavEaten = PressKey(service, platform, 0xA3);
+			ReleaseKey(service, platform, 0xA3);
+			ReleaseKey(service, platform, VK_Q);
+			ReleaseKey(service, platform, VK_LCTRL);
+
+			Assert.Equal(1, heldCount);
+			Assert.Equal(1, navCount);
+			Assert.True(actualNavEaten);
+		}
+
+		[Fact]
+		public void ProcessKeyEvent_GenericModifierSavedBeforeEnablingDistinguishMode_StillMatchesEitherSide() {
+			// Given: generic Ctrl (0x11) + Q saved before user enabled DistinguishLeftRightModifiers
+			var config = new AppConfig {
+				HotkeyKeys = [0x11, VK_Q],
+				DistinguishLeftRightModifiers = true
+			};
+			var (service, platform) = CreateService(config);
+			using var _ = service;
+			int heldCount = 0;
+			service.HotkeyHeldDown += () => heldCount++;
+
+			// When: press RCtrl + Q
+			PressKey(service, platform, 0xA3);
+			PressKey(service, platform, VK_Q);
+			ReleaseKey(service, platform, VK_Q);
+			ReleaseKey(service, platform, 0xA3);
+
+			// Then
+			Assert.Equal(1, heldCount);
 		}
 
 		[Fact]
@@ -1007,19 +1113,22 @@ namespace Switcher.Tests {
 		[InlineData(0x41)] // A
 		[InlineData(0x6F)] // Num/ (just below F1)
 		[InlineData(0x88)] // Unassigned (just above F24)
-		public void StartCapturing_DisallowedSingleKeyReleased_ClearsCapturedWithoutCommitting(int disallowedVk) {
+		public void StartCapturing_DisallowedSingleKeyReleased_ClearsCapturedAndDisplayWithoutCommitting(int disallowedVk) {
 			// Given
 			var (service, platform) = CreateService();
 			using var _ = service;
 			platform.DelayHandler = (_, token) => Task.Delay(Timeout.Infinite, token);
 			List<int>? actualCombo = null;
+			List<string> displays = [];
 			service.HotkeyCaptured += c => actualCombo = c;
+			service.DisplayUpdated += d => displays.Add(d);
 			service.StartCapturing(singleKey: false);
 
-			// When: disallowed key released alone -> rejected -> then CapsLock captured alone
+			// When: disallowed key released alone -> rejected & display cleared -> then CapsLock captured alone
 			PressKey(service, platform, disallowedVk);
 			ReleaseKey(service, platform, disallowedVk);
 			Assert.Null(actualCombo);
+			Assert.Equal("", displays[^1]);
 
 			PressKey(service, platform, VK_CAPS);
 			ReleaseKey(service, platform, VK_CAPS);
@@ -1095,7 +1204,7 @@ namespace Switcher.Tests {
 			List<int> actualCombo = await capturedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
 			// Then
-			Assert.Equal([VK_LCTRL, VK_Q], actualCombo);
+			Assert.Equal([0x11, VK_Q], actualCombo);
 		}
 
 		[Fact]

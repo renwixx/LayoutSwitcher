@@ -1,19 +1,33 @@
 using Microsoft.Win32;
 using Switcher.Models;
 using Switcher.Services;
+using Switcher.UI;
 using System.ComponentModel;
 using System.Reflection;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using static Switcher.UI.Loc;
+using static Switcher.UI.UiControls;
 
 namespace Switcher {
-	public partial class MainWindow : Window {
-		private const string MainHotkeyPlaceholder = "Click to set main hot key...";
-		private const string NavHotkeyPlaceholder = "Click to set navigation key...";
+	internal enum SettingsPage {
+		General,
+		Hotkeys,
+		Wheel,
+		Excluded,
+		Advanced
+	}
 
-		private static readonly SolidColorBrush BrushIdling = CreateBrush("#18181B");
-		private static readonly SolidColorBrush BrushCapturing = CreateBrush("#27272A");
+	public partial class MainWindow : Window {
+		private static readonly Lazy<BitmapImage> ActiveIconImage = new(() => LoadIcon("pack://application:,,,/ico/icon.ico"));
+		private static readonly Lazy<BitmapImage> PausedIconImage = new(() => LoadIcon("pack://application:,,,/ico/icon-paused.ico"));
+
+		private readonly ScrollViewer _scroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+		private readonly string _versionText;
 
 		private KeyboardHookService? _keyboardHook;
 		private LayoutConverterService? _layoutConverter;
@@ -21,34 +35,48 @@ namespace Switcher {
 		private RadialMenuWindow? _radialMenu;
 
 		private AppConfig _config = new();
-		private string _originalBindingText = "";
-		private string _originalNavigationBindingText = "";
-		private bool _isExiting;
-		private bool _cleanedUp;
+		private SettingsPage _page = SettingsPage.General;
+		private int _previewSliceIndex;
+		private List<RunningAppInfo> _runningApps = [];
+
+		private TextBlock? _sidebarStatusText;
+		private Ellipse? _sidebarStatusDot;
+		private string _statusText = "Idling...";
+		private BadgeTone _statusTone = BadgeTone.Accent;
+
+		private string? _inlineNoticeText;
+		private BadgeTone _inlineNoticeTone = BadgeTone.Accent;
+
+		private string? _capturePreviewText;
 		private bool _isCapturingMain;
 		private bool _isCapturingNav;
+		private bool _isExiting;
+		private bool _cleanedUp;
 		private bool _elevatedNoticeShown;
 
-		private static SolidColorBrush CreateBrush(string hex) {
-			var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
-			brush.Freeze();
-			return brush;
-		}
+		private long _menuShowGeneration;
+		private bool _isHotkeySessionActive;
+		private string? _pendingDefaultLayout;
+		private int _pendingNavSteps;
+		private CancellationTokenSource? _wheelDelayCts;
 
 		public MainWindow() {
 			InitializeComponent();
-			VersionLabel.Text = GetVersionString();
+			_versionText = GetVersionString();
 
 			Closing += Window_Closing;
 			Deactivated += Window_Deactivated;
 			SystemEvents.PowerModeChanged += OnPowerModeChanged;
 			SystemEvents.SessionSwitch += OnSessionSwitch;
+			SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 		}
 
 		public void InitializeStartup() {
 			InitializeTrayIcon();
 
 			_config = ConfigService.Load(out string? configWarning);
+			ApplyAppearanceAndLocale();
+
 			_layoutConverter = new LayoutConverterService(_config.UseDynamicSystemLayouts);
 			_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
 			_textSwitchService = new TextSwitchService(_layoutConverter);
@@ -69,36 +97,46 @@ namespace Switcher {
 			_keyboardHook.SetConfig(_config);
 
 			_radialMenu = new RadialMenuWindow();
-			_radialMenu.LayoutSelected += targetLayout => _ = ExecuteSwitchAsync(targetLayout);
-			_radialMenu.Canceled += () => _keyboardHook.ClearPressedKeys();
+			_radialMenu.LayoutSelected += targetLayout => {
+				CancelPendingHotkeySession();
+				_ = ExecuteSwitchAsync(targetLayout);
+			};
+			_radialMenu.Canceled += () => {
+				CancelPendingHotkeySession();
+				_keyboardHook.ClearPressedKeys();
+			};
 
-			string? currentBinding = _keyboardHook.GetCurrentBindingText();
-			if (currentBinding != null) {
-				BindSelectedTextBox.Text = currentBinding;
-			} else {
-				BindSelectedTextBox.Text = MainHotkeyPlaceholder;
-				Show();
-			}
+			_config.StartWithWindows = StartupService.IsEnabled();
+			_statusText = T("Idling", "Ожидание");
+			_statusTone = BadgeTone.Success;
 
-			BindNavigationTextBox.Text = _config.NavigationKey.HasValue
-				? KeyboardHookService.FormatVirtualKey(_config.NavigationKey.Value)
-				: NavHotkeyPlaceholder;
-
-			IsChangeLanguage.IsChecked = _config.ChangeLanguageToTarget;
-			OpenMenuAtCaretCheckBox.IsChecked = _config.OpenMenuAtCaret;
-
-			bool autostartActual = StartupService.IsEnabled();
-			_config.StartWithWindows = autostartActual;
-			StartWithWindowsCheckBox.IsChecked = autostartActual;
+			RebuildTrayContextMenu();
+			RebuildUi();
 
 			if (!_keyboardHook.IsHookInstalled)
 				HandleHookInstallFailed(0);
+
+			if (_keyboardHook.GetCurrentBindingText() == null) {
+				_page = SettingsPage.Hotkeys;
+				RebuildUi();
+				Show();
+			}
 
 			if (configWarning != null)
 				MyNotifyIcon.ShowNotification("Switcher", configWarning);
 
 			if (_layoutConverter.LoadWarnings.Count > 0)
 				MyNotifyIcon.ShowNotification("Switcher", _layoutConverter.LoadWarnings[0]);
+		}
+
+		private void ApplyAppearanceAndLocale() {
+			Loc.Apply(_config.Language);
+			Theme.Apply(_config.Theme);
+			Background = Theme.Page;
+			Foreground = Theme.Text;
+			FontFamily = Theme.UiFont;
+			Title = T("Switcher — Settings", "Switcher — Настройки");
+			Theme.ApplyTitleBar(this);
 		}
 
 		private void InitializeTrayIcon() {
@@ -128,6 +166,290 @@ namespace Switcher {
 			}
 		}
 
+		private static BitmapImage LoadIcon(string packUri) {
+			var bmp = new BitmapImage();
+			bmp.BeginInit();
+			bmp.UriSource = new Uri(packUri);
+			bmp.CacheOption = BitmapCacheOption.OnLoad;
+			bmp.EndInit();
+			bmp.Freeze();
+			return bmp;
+		}
+
+		private void RebuildTrayContextMenu() {
+			bool paused = _keyboardHook?.IsPaused == true;
+			MyNotifyIcon.IconSource = paused ? PausedIconImage.Value : ActiveIconImage.Value;
+			MyNotifyIcon.ToolTipText = paused ? T("Switcher (Paused)", "Switcher (На паузе)") : "Switcher";
+
+			var menu = new ContextMenu {
+				Background = Theme.Card,
+				Foreground = Theme.Text,
+				BorderBrush = Theme.CardBorder,
+				BorderThickness = new Thickness(1),
+				Padding = new Thickness(4),
+				Template = CreateContextMenuTemplate()
+			};
+
+			menu.Items.Add(CreateTrayMenuItem(T("Settings", "Настройки"), (_, _) => ShowAndActivate()));
+			menu.Items.Add(CreateTrayMenuItem(paused ? T("Resume", "Возобновить") : T("Pause", "Пауза"), (_, _) => TogglePause()));
+			menu.Items.Add(CreateTraySeparator());
+			menu.Items.Add(CreateTrayMenuItem(T("Exit", "Выход"), (_, _) => ExitApp()));
+
+			MyNotifyIcon.ContextMenu = menu;
+		}
+
+		private static ControlTemplate CreateContextMenuTemplate() {
+			var template = new ControlTemplate(typeof(ContextMenu));
+			var border = new FrameworkElementFactory(typeof(Border));
+			border.SetValue(Border.BackgroundProperty, Theme.Card);
+			border.SetValue(Border.BorderBrushProperty, Theme.CardBorder);
+			border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+			border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+			border.SetValue(Border.PaddingProperty, new Thickness(4));
+
+			var stack = new FrameworkElementFactory(typeof(StackPanel));
+			stack.SetValue(Panel.IsItemsHostProperty, true);
+			border.AppendChild(stack);
+			template.VisualTree = border;
+			return template;
+		}
+
+		private static MenuItem CreateTrayMenuItem(string header, RoutedEventHandler onClick) {
+			var template = new ControlTemplate(typeof(MenuItem));
+			var border = new FrameworkElementFactory(typeof(Border), "itemBorder");
+			border.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+			border.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+			border.SetValue(Border.PaddingProperty, new Thickness(12, 6, 12, 6));
+
+			var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+			presenter.SetValue(ContentPresenter.ContentSourceProperty, "Header");
+			presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+			border.AppendChild(presenter);
+			template.VisualTree = border;
+
+			var hoverTrigger = new Trigger { Property = MenuItem.IsHighlightedProperty, Value = true };
+			hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, Theme.Hover, "itemBorder"));
+			template.Triggers.Add(hoverTrigger);
+
+			var item = new MenuItem {
+				Header = header,
+				Foreground = Theme.Text,
+				FontFamily = Theme.UiFont,
+				FontSize = 13,
+				Cursor = Cursors.Hand,
+				Template = template
+			};
+			item.Click += onClick;
+			return item;
+		}
+
+		private static Separator CreateTraySeparator() {
+			var template = new ControlTemplate(typeof(Separator));
+			var line = new FrameworkElementFactory(typeof(Border));
+			line.SetValue(FrameworkElement.HeightProperty, 1.0);
+			line.SetValue(Border.BackgroundProperty, Theme.CardBorder);
+			template.VisualTree = line;
+
+			return new Separator {
+				Height = 1,
+				Margin = new Thickness(6, 4, 6, 4),
+				Template = template
+			};
+		}
+
+		private void SelectPage(SettingsPage page) {
+			if (page == _page)
+				return;
+
+			CancelActiveCapture();
+			_inlineNoticeText = null;
+			_page = page;
+
+			if (page == SettingsPage.Wheel && _layoutConverter?.ReloadIfSystemLayoutsChanged() == true)
+				_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
+
+			if (page == SettingsPage.Excluded)
+				_runningApps = EnumerateOpenWindowApps();
+
+			RebuildUi();
+			_scroll.ScrollToTop();
+		}
+
+		private void RebuildUi() {
+			double offset = _scroll.VerticalOffset;
+
+			var grid = new Grid();
+			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(224) });
+			grid.ColumnDefinitions.Add(new ColumnDefinition());
+
+			grid.Children.Add(BuildSidebar());
+
+			var pagePanel = new StackPanel {
+				Margin = new Thickness(32, 28, 32, 32),
+				MaxWidth = _page == SettingsPage.Wheel ? 920 : 680,
+				HorizontalAlignment = HorizontalAlignment.Stretch
+			};
+
+			switch (_page) {
+				case SettingsPage.General:
+					BuildGeneralPage(pagePanel);
+					break;
+				case SettingsPage.Hotkeys:
+					BuildHotkeysPage(pagePanel);
+					break;
+				case SettingsPage.Wheel:
+					BuildWheelPage(pagePanel);
+					break;
+				case SettingsPage.Excluded:
+					BuildExcludedPage(pagePanel);
+					break;
+				case SettingsPage.Advanced:
+					BuildAdvancedPage(pagePanel);
+					break;
+			}
+
+			_scroll.Content = pagePanel;
+			(_scroll.Parent as Grid)?.Children.Remove(_scroll);
+			Grid.SetColumn(_scroll, 1);
+			grid.Children.Add(_scroll);
+
+			RootHost.Content = grid;
+			_scroll.UpdateLayout();
+			_scroll.ScrollToVerticalOffset(offset);
+		}
+
+		private Border BuildSidebar() {
+			var dock = new DockPanel { Margin = new Thickness(14, 20, 14, 16) };
+
+			var brand = new DockPanel { Margin = new Thickness(6, 0, 0, 22) };
+			var logo = new Image {
+				Source = ActiveIconImage.Value,
+				Width = 32,
+				Height = 32,
+				Margin = new Thickness(0, 0, 10, 0),
+				VerticalAlignment = VerticalAlignment.Center
+			};
+			DockPanel.SetDock(logo, Dock.Left);
+			brand.Children.Add(logo);
+
+			var brandText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+			var appName = Text("Switcher", 17, FontWeights.SemiBold, wrap: false);
+			appName.FontFamily = Theme.DisplayFont;
+			brandText.Children.Add(appName);
+			brandText.Children.Add(Text(T("Layout utility", "Смена раскладки"), 11.5, brush: Theme.Muted, wrap: false));
+			brand.Children.Add(brandText);
+			DockPanel.SetDock(brand, Dock.Top);
+			dock.Children.Add(brand);
+
+			var footer = new StackPanel { Margin = new Thickness(6, 12, 6, 0) };
+			var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+			_sidebarStatusDot = new Ellipse {
+				Width = 7,
+				Height = 7,
+				Fill = StatusBrush(_statusTone),
+				VerticalAlignment = VerticalAlignment.Center,
+				Margin = new Thickness(0, 1, 8, 0)
+			};
+			_sidebarStatusText = Text(_statusText, 12, FontWeights.Medium, Theme.Secondary, wrap: false);
+			statusRow.Children.Add(_sidebarStatusDot);
+			statusRow.Children.Add(_sidebarStatusText);
+			footer.Children.Add(statusRow);
+
+			var ver = Text(_versionText, 11.5, brush: Theme.Muted, wrap: false);
+			ver.FontFamily = Theme.MonoFont;
+			ver.Margin = new Thickness(15, 4, 0, 0);
+			footer.Children.Add(ver);
+
+			DockPanel.SetDock(footer, Dock.Bottom);
+			dock.Children.Add(footer);
+
+			var nav = new StackPanel();
+			foreach (SettingsPage page in Enum.GetValues<SettingsPage>())
+				nav.Children.Add(BuildNavItem(page));
+			dock.Children.Add(nav);
+
+			return new Border {
+				Background = Theme.Sidebar,
+				BorderBrush = Theme.CardBorder,
+				BorderThickness = new Thickness(0, 0, 1, 0),
+				Child = dock
+			};
+		}
+
+		private Border BuildNavItem(SettingsPage page) {
+			bool active = page == _page;
+			var row = new StackPanel { Orientation = Orientation.Horizontal };
+			row.Children.Add(new TextBlock {
+				Text = PageGlyph(page),
+				FontFamily = Theme.Icons,
+				FontSize = 15,
+				Width = 20,
+				TextAlignment = TextAlignment.Center,
+				Foreground = active ? Theme.Accent : Theme.Secondary,
+				VerticalAlignment = VerticalAlignment.Center,
+				Margin = new Thickness(0, 0, 10, 0)
+			});
+			row.Children.Add(Text(PageName(page), 13.5, active ? FontWeights.SemiBold : FontWeights.Normal, active ? Theme.Text : Theme.Secondary, wrap: false));
+
+			var item = new Border {
+				Background = active ? Theme.AccentSoft : Brushes.Transparent,
+				CornerRadius = new CornerRadius(8),
+				Padding = new Thickness(10, 8, 10, 8),
+				Margin = new Thickness(0, 0, 0, 2),
+				Cursor = Cursors.Hand,
+				Child = row
+			};
+			if (!active) {
+				item.MouseEnter += (_, _) => item.Background = Theme.Hover;
+				item.MouseLeave += (_, _) => item.Background = Brushes.Transparent;
+			}
+			item.MouseLeftButtonUp += (_, e) => {
+				e.Handled = true;
+				SelectPage(page);
+			};
+			return item;
+		}
+
+		private static string PageName(SettingsPage page) => page switch {
+			SettingsPage.General => T("General", "Основные"),
+			SettingsPage.Hotkeys => T("Hotkeys", "Клавиши"),
+			SettingsPage.Wheel => T("Wheel & languages", "Колесо и языки"),
+			SettingsPage.Excluded => T("Excluded apps", "Исключения"),
+			_ => T("Advanced", "Дополнительно")
+		};
+
+		private static string PageGlyph(SettingsPage page) => page switch {
+			SettingsPage.General => "\uE713",
+			SettingsPage.Hotkeys => "\uE765",
+			SettingsPage.Wheel => "\uE8EE",
+			SettingsPage.Excluded => "\uE711",
+			_ => "\uE90F"
+		};
+
+		private static Brush StatusBrush(BadgeTone tone) => tone switch {
+			BadgeTone.Success => Theme.Success,
+			BadgeTone.Warning => Theme.Warning,
+			BadgeTone.Error => Theme.Error,
+			BadgeTone.Accent => Theme.Accent,
+			_ => Theme.Muted
+		};
+
+		private void SetStatus(string text, BadgeTone tone) {
+			_statusText = text;
+			_statusTone = tone;
+			if (_sidebarStatusText != null)
+				_sidebarStatusText.Text = text;
+			if (_sidebarStatusDot != null)
+				_sidebarStatusDot.Fill = StatusBrush(tone);
+		}
+
+		private void ShowInlineNotice(string message, BadgeTone tone) {
+			_inlineNoticeText = message;
+			_inlineNoticeTone = tone;
+			if (IsVisible)
+				RebuildUi();
+		}
+
 		private static string GetVersionString() {
 			var asm = Assembly.GetExecutingAssembly();
 			string? info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
@@ -154,7 +476,6 @@ namespace Switcher {
 		}
 
 		private void Window_Deactivated(object? sender, EventArgs e) {
-			// Cancel hotkey capture if user switches away (e.g. Alt+Tab) so system navigation is not captured.
 			CancelActiveCapture();
 		}
 
@@ -162,8 +483,12 @@ namespace Switcher {
 			if (!_isCapturingMain && !_isCapturingNav)
 				return;
 
-			RestoreOriginalText();
+			_isCapturingMain = false;
+			_isCapturingNav = false;
+			_capturePreviewText = null;
 			_keyboardHook?.StopCapturing();
+			if (IsVisible)
+				RebuildUi();
 		}
 
 		protected override void OnClosed(EventArgs e) {
@@ -176,16 +501,34 @@ namespace Switcher {
 				return;
 
 			_cleanedUp = true;
+			CancelPendingHotkeySession();
 			SystemEvents.PowerModeChanged -= OnPowerModeChanged;
 			SystemEvents.SessionSwitch -= OnSessionSwitch;
+			SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
 			_radialMenu?.ForceClose();
 			MyNotifyIcon?.Dispose();
 			_keyboardHook?.Dispose();
 		}
 
+		private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e) {
+			if (e.Category != UserPreferenceCategory.General || _config.Theme != "system")
+				return;
+
+			Dispatcher.InvokeAsync(() => {
+				int prevRev = Theme.Revision;
+				ApplyAppearanceAndLocale();
+				if (Theme.Revision != prevRev) {
+					RebuildTrayContextMenu();
+					if (IsVisible)
+						RebuildUi();
+				}
+			});
+		}
+
 		private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e) {
 			if (e.Mode == PowerModes.Suspend) {
 				Dispatcher.InvokeAsync(() => {
+					CancelPendingHotkeySession();
 					_radialMenu?.HideMenu();
 					_keyboardHook?.ClearPressedKeys();
 				});
@@ -197,6 +540,7 @@ namespace Switcher {
 		private void OnSessionSwitch(object sender, SessionSwitchEventArgs e) {
 			if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.RemoteDisconnect or SessionSwitchReason.ConsoleDisconnect) {
 				Dispatcher.InvokeAsync(() => {
+					CancelPendingHotkeySession();
 					_radialMenu?.HideMenu();
 					_keyboardHook?.ClearPressedKeys();
 				});
@@ -207,112 +551,94 @@ namespace Switcher {
 
 		private void HandleHookInstallFailed(int win32Error) {
 			Dispatcher.InvokeAsync(() => {
-				StatusLabel.Text = "Hook failed (check log)";
+				SetStatus(T("Hook failed", "Ошибка хука"), BadgeTone.Error);
 				MyNotifyIcon.ShowNotification(
 					"Switcher",
 					win32Error != 0
-						? $"Keyboard hook failed to install (error {win32Error})."
-						: "Keyboard hook failed to install. Check log for details."
+						? T($"Keyboard hook failed to install (error {win32Error}).", $"Не удалось установить хук клавиатуры (ошибка {win32Error}).")
+						: T("Keyboard hook failed to install. Check log for details.", "Не удалось установить хук клавиатуры. Подробности в логе.")
 				);
 			});
 		}
 
-		private void BindSelectedTextBox_Click(object sender, MouseButtonEventArgs e) {
-			if (e.ChangedButton == MouseButton.Right) {
-				_keyboardHook?.StopCapturing();
-				ClearMainHotkey();
-				e.Handled = true;
-				return;
-			}
-
-			if (e.ChangedButton != MouseButton.Left)
-				return;
-
-			if (_isCapturingNav) {
-				BindNavigationTextBox.Text = _originalNavigationBindingText;
-				BindNavigationTextBox.Background = BrushIdling;
-				_isCapturingNav = false;
-			}
-
-			if (!_isCapturingMain)
-				_originalBindingText = BindSelectedTextBox.Text;
-
-			BindSelectedTextBox.Background = BrushCapturing;
+		private void StartMainHotkeyCapture() {
+			_isCapturingNav = false;
 			_isCapturingMain = true;
+			_capturePreviewText = null;
+			_inlineNoticeText = null;
 			_keyboardHook?.StartCapturing(singleKey: false);
+			RebuildUi();
 		}
 
-		private void BindNavigationTextBox_Click(object sender, MouseButtonEventArgs e) {
-			if (e.ChangedButton == MouseButton.Right) {
-				_keyboardHook?.StopCapturing();
-				ClearNavigationKey();
-				e.Handled = true;
-				return;
-			}
-
-			if (e.ChangedButton != MouseButton.Left)
-				return;
-
-			if (_isCapturingMain) {
-				BindSelectedTextBox.Text = _originalBindingText;
-				BindSelectedTextBox.Background = BrushIdling;
-				_isCapturingMain = false;
-			}
-
-			if (!_isCapturingNav)
-				_originalNavigationBindingText = BindNavigationTextBox.Text;
-
-			BindNavigationTextBox.Background = BrushCapturing;
+		private void StartNavHotkeyCapture() {
+			_isCapturingMain = false;
 			_isCapturingNav = true;
+			_capturePreviewText = null;
+			_inlineNoticeText = null;
 			_keyboardHook?.StartCapturing(singleKey: true);
+			RebuildUi();
 		}
 
 		private void UpdateBindingText(string text) {
 			Dispatcher.InvokeAsync(() => {
-				if (_isCapturingMain)
-					BindSelectedTextBox.Text = text;
-				else if (_isCapturingNav)
-					BindNavigationTextBox.Text = text;
+				if (!_isCapturingMain && !_isCapturingNav)
+					return;
+
+				_capturePreviewText = string.IsNullOrEmpty(text) ? null : text;
+				if (IsVisible && _page == SettingsPage.Hotkeys)
+					RebuildUi();
 			});
 		}
 
 		private void UpdateStatusText(string status) {
 			Dispatcher.InvokeAsync(() => {
-				if (status == "Idling..." && _keyboardHook?.IsPaused == true)
-					StatusLabel.Text = "Paused";
-				else
-					StatusLabel.Text = status;
+				if (status == "Idling...") {
+					if (_keyboardHook?.IsPaused == true)
+						SetStatus(T("Paused", "На паузе"), BadgeTone.Warning);
+					else
+						SetStatus(T("Idling", "Ожидание"), BadgeTone.Success);
+				} else {
+					string localized = status.StartsWith("Listening...", StringComparison.Ordinal)
+						? T(status, status.Replace("Listening...", "Ожидание клавиш...", StringComparison.Ordinal))
+						: status;
+					SetStatus(localized, BadgeTone.Accent);
+				}
 			});
 		}
 
 		private void RestoreOriginalText() {
 			Dispatcher.InvokeAsync(() => {
-				if (_isCapturingMain)
-					BindSelectedTextBox.Text = _originalBindingText;
-				else if (_isCapturingNav)
-					BindNavigationTextBox.Text = _originalNavigationBindingText;
+				_capturePreviewText = null;
+				if (IsVisible && _page == SettingsPage.Hotkeys)
+					RebuildUi();
 			});
 		}
 
 		private void ResetUI() {
 			Dispatcher.InvokeAsync(() => {
-				BindSelectedTextBox.Background = BrushIdling;
-				BindNavigationTextBox.Background = BrushIdling;
-				StatusLabel.Text = _keyboardHook?.IsPaused == true ? "Paused" : "Idling...";
 				_isCapturingMain = false;
 				_isCapturingNav = false;
+				_capturePreviewText = null;
+				if (_keyboardHook?.IsPaused == true)
+					SetStatus(T("Paused", "На паузе"), BadgeTone.Warning);
+				else
+					SetStatus(T("Idling", "Ожидание"), BadgeTone.Success);
+
+				if (IsVisible && _page == SettingsPage.Hotkeys)
+					RebuildUi();
 			});
 		}
 
 		internal static (bool Accepted, bool ClearNavKey) EvaluateCapturedMainHotkey(
 			List<int> keys,
 			int? currentNavigationKey,
-			Func<List<int>, bool> isWindowsLayoutHotkey
+			Func<List<int>, bool> isWindowsLayoutHotkey,
+			bool distinguishLeftRight = false
 		) {
 			if (isWindowsLayoutHotkey(keys))
 				return (false, false);
 
-			bool clearNav = KeyboardHookService.HotkeyContainsKey(keys, currentNavigationKey);
+			bool clearNav = KeyboardHookService.HotkeyContainsKey(keys, currentNavigationKey, distinguishLeftRight);
 			return (true, clearNav);
 		}
 
@@ -322,22 +648,25 @@ namespace Switcher {
 					return;
 
 				_isCapturingMain = false;
+				_capturePreviewText = null;
 
-				var (accepted, clearNav) = EvaluateCapturedMainHotkey(keys, _config.NavigationKey, KeyboardHookService.IsWindowsLayoutHotkey);
+				var (accepted, clearNav) = EvaluateCapturedMainHotkey(
+					keys,
+					_config.NavigationKey,
+					KeyboardHookService.IsWindowsLayoutHotkey,
+					_config.DistinguishLeftRightModifiers
+				);
 				if (!accepted) {
 					_keyboardHook?.ClearPressedKeys();
-					BindSelectedTextBox.Text = _originalBindingText;
-					MyNotifyIcon.ShowNotification(
-						"Switcher",
-						"This hotkey is already used by Windows to switch keyboard layouts. Please choose another."
+					ShowInlineNotice(
+						T("This hotkey is already used by Windows to switch layouts. Choose another.", "Это сочетание уже используется Windows для смены раскладки. Выберите другое."),
+						BadgeTone.Warning
 					);
 					return;
 				}
 
-				if (clearNav) {
+				if (clearNav)
 					_config.NavigationKey = null;
-					BindNavigationTextBox.Text = NavHotkeyPlaceholder;
-				}
 
 				_config.HotkeyKeys = keys;
 				bool saved = SaveConfigWithNotice();
@@ -345,13 +674,13 @@ namespace Switcher {
 				_keyboardHook?.ClearPressedKeys();
 
 				string? text = _keyboardHook?.GetCurrentBindingText();
-				BindSelectedTextBox.Text = text ?? MainHotkeyPlaceholder;
-
 				if (saved) {
 					string message = clearNav
-						? $"New hotkey saved: {text} (overlapping navigation key cleared)"
-						: $"New hotkey saved: {text}";
-					MyNotifyIcon.ShowNotification("Switcher", message);
+						? T($"Saved: {text} (overlapping navigation key cleared)", $"Сохранено: {text} (пересекающаяся клавиша навигации очищена)")
+						: T($"Saved: {text}", $"Сохранено: {text}");
+					ShowInlineNotice(message, BadgeTone.Success);
+				} else {
+					RebuildUi();
 				}
 			});
 		}
@@ -362,13 +691,13 @@ namespace Switcher {
 					return;
 
 				_isCapturingNav = false;
+				_capturePreviewText = null;
 
 				if (_keyboardHook != null && _keyboardHook.OverlapsMainHotkey(key)) {
 					_keyboardHook.ClearPressedKeys();
-					BindNavigationTextBox.Text = _originalNavigationBindingText;
-					MyNotifyIcon.ShowNotification(
-						"Switcher",
-						"Navigation key cannot be part of the main hotkey combination."
+					ShowInlineNotice(
+						T("Navigation key cannot overlap the main hotkey combination.", "Клавиша навигации не может совпадать с главной комбинацией."),
+						BadgeTone.Warning
 					);
 					return;
 				}
@@ -379,9 +708,10 @@ namespace Switcher {
 				_keyboardHook?.ClearPressedKeys();
 
 				string text = KeyboardHookService.FormatVirtualKey(key);
-				BindNavigationTextBox.Text = text;
 				if (saved)
-					MyNotifyIcon.ShowNotification("Switcher", $"New navigation key saved: {text}");
+					ShowInlineNotice(T($"Navigation key saved: {text}", $"Клавиша навигации сохранена: {text}"), BadgeTone.Success);
+				else
+					RebuildUi();
 			});
 		}
 
@@ -391,105 +721,148 @@ namespace Switcher {
 					return;
 
 				_isCapturingNav = false;
+				_capturePreviewText = null;
 				ClearNavigationKey();
 			});
 		}
 
 		private void ClearMainHotkey() {
+			CancelActiveCapture();
 			_config.HotkeyKeys = null;
 			bool saved = SaveConfigWithNotice();
 			_keyboardHook?.SetConfig(_config);
 			_keyboardHook?.ClearPressedKeys();
 
-			BindSelectedTextBox.Text = MainHotkeyPlaceholder;
 			if (saved)
-				MyNotifyIcon.ShowNotification("Switcher", "Main hotkey cleared");
+				ShowInlineNotice(T("Main hotkey cleared", "Главная комбинация очищена"), BadgeTone.Neutral);
+			else
+				RebuildUi();
 		}
 
 		private void ClearNavigationKey() {
+			CancelActiveCapture();
 			_config.NavigationKey = null;
 			bool saved = SaveConfigWithNotice();
 			_keyboardHook?.SetConfig(_config);
 			_keyboardHook?.ClearPressedKeys();
 
-			BindNavigationTextBox.Text = NavHotkeyPlaceholder;
 			if (saved)
-				MyNotifyIcon.ShowNotification("Switcher", "Navigation key cleared");
+				ShowInlineNotice(T("Navigation key cleared", "Клавиша навигации очищена"), BadgeTone.Neutral);
+			else
+				RebuildUi();
 		}
 
 		private bool SaveConfigWithNotice() {
 			if (ConfigService.Save(_config))
 				return true;
 
-			MyNotifyIcon.ShowNotification("Switcher", "Failed to save configuration. Check log for details.");
+			string err = T("Failed to save configuration. Check log for details.", "Не удалось сохранить настройки. Подробности в логе.");
+			if (IsVisible)
+				ShowInlineNotice(err, BadgeTone.Error);
+			else
+				MyNotifyIcon.ShowNotification("Switcher", err);
 			return false;
 		}
 
-		private void IsChangeLanguage_Click(object sender, RoutedEventArgs e) {
-			_config.ChangeLanguageToTarget = IsChangeLanguage.IsChecked ?? false;
-			SaveConfigWithNotice();
-		}
+		internal static int ParseWheelDelayMs(string? raw, int fallback) {
+			if (int.TryParse(raw?.Trim(), out int parsed))
+				return Math.Clamp(parsed, 0, 1000);
 
-		private void StartWithWindows_Click(object sender, RoutedEventArgs e) {
-			bool desired = StartWithWindowsCheckBox.IsChecked ?? false;
-			if (!StartupService.SetEnabled(desired)) {
-				StartWithWindowsCheckBox.IsChecked = !desired;
-				MyNotifyIcon.ShowNotification("Switcher", "Failed to update Windows startup setting.");
-				return;
-			}
-
-			_config.StartWithWindows = desired;
-			SaveConfigWithNotice();
-		}
-
-		private void OpenMenuAtCaret_Click(object sender, RoutedEventArgs e) {
-			_config.OpenMenuAtCaret = OpenMenuAtCaretCheckBox.IsChecked ?? false;
-			SaveConfigWithNotice();
-		}
-
-		private void LanguageSettings_Click(object sender, RoutedEventArgs e) {
-			if (_layoutConverter == null)
-				return;
-
-			var window = new LanguageSettingsWindow(_config, _layoutConverter) {
-				Owner = this
-			};
-			window.ShowDialog();
-		}
-
-		private void ExcludedApps_Click(object sender, RoutedEventArgs e) {
-			var window = new ExcludedAppsWindow(_config) {
-				Owner = this
-			};
-			window.ShowDialog();
+			return Math.Clamp(fallback, 0, 1000);
 		}
 
 		private void HandleNavigationHotkeyPressed() {
-			Dispatcher.InvokeAsync(() => _radialMenu?.NextItem());
+			Dispatcher.InvokeAsync(() => {
+				if (_radialMenu?.IsMenuOpen == true) {
+					_radialMenu.NextItem();
+				} else if (_isHotkeySessionActive) {
+					_pendingNavSteps++;
+					try {
+						_wheelDelayCts?.Cancel();
+					} catch (ObjectDisposedException) {
+					}
+				}
+			});
+		}
+
+		private void CancelPendingHotkeySession() {
+			_menuShowGeneration++;
+			_isHotkeySessionActive = false;
+			_pendingDefaultLayout = null;
+			_pendingNavSteps = 0;
+
+			if (_wheelDelayCts != null) {
+				try {
+					_wheelDelayCts.Cancel();
+				} catch (ObjectDisposedException) {
+				}
+				_wheelDelayCts.Dispose();
+				_wheelDelayCts = null;
+			}
 		}
 
 		private void HandleHotkeyHeldDown() {
-			Dispatcher.InvokeAsync(() => {
-				if (_layoutConverter == null || _textSwitchService == null || _radialMenu == null)
-					return;
+			_ = Dispatcher.InvokeAsync(HandleHotkeyHeldDownAsync);
+		}
 
-				var sanitizedLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
-				if (sanitizedLoop.Count == 0)
-					return;
+		private async Task HandleHotkeyHeldDownAsync() {
+			if (_layoutConverter == null || _textSwitchService == null || _radialMenu == null)
+				return;
 
-				string? currentLayoutName = _textSwitchService.GetCurrentLayoutName();
-				var ordered = BuildOrderedLayouts(sanitizedLoop, currentLayoutName);
+			if (_config.Theme == "system")
+				Theme.Apply(_config.Theme);
 
-				var menuItems = ordered
-					.Select(name => new RadialMenuItem(name, _layoutConverter.GetDisplayCode(name)))
-					.ToList();
+			if (_layoutConverter.ReloadIfSystemLayoutsChanged())
+				_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
 
-				(int X, int Y)? anchor = null;
-				if (_config.OpenMenuAtCaret && _textSwitchService.TryGetCaretScreenPosition(out int cx, out int cy))
-					anchor = (cx, cy);
+			var sanitizedLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
+			if (sanitizedLoop.Count == 0)
+				return;
 
-				_radialMenu.ShowMenu(menuItems, anchor);
-			});
+			string? currentLayoutName = _textSwitchService.GetCurrentLayoutName();
+			string? currentDisplayCode = currentLayoutName != null
+				? _layoutConverter.GetDisplayCode(currentLayoutName)
+				: null;
+			var ordered = BuildOrderedLayouts(sanitizedLoop, currentLayoutName);
+
+			var menuItems = ordered
+				.Select(name => new RadialMenuItem(name, _layoutConverter.GetDisplayCode(name), Loc.FormatLayoutName(name)))
+				.ToList();
+
+			CancelPendingHotkeySession();
+			long generation = ++_menuShowGeneration;
+			_isHotkeySessionActive = true;
+			_pendingDefaultLayout = ordered[0];
+
+			Task<(bool Found, int X, int Y)> caretTask = _config.OpenMenuAtCaret
+				? _textSwitchService.TryGetCaretScreenPositionAsync()
+				: Task.FromResult((false, 0, 0));
+
+			if (_config.WheelDelayMs > 0) {
+				_wheelDelayCts = new CancellationTokenSource();
+				CancellationToken token = _wheelDelayCts.Token;
+				try {
+					await Task.Delay(_config.WheelDelayMs, token);
+				} catch (OperationCanceledException) {
+				}
+			}
+
+			if (generation != _menuShowGeneration || !_isHotkeySessionActive)
+				return;
+
+			(int X, int Y)? anchor = null;
+			var (found, cx, cy) = await caretTask;
+			if (generation != _menuShowGeneration || !_isHotkeySessionActive)
+				return;
+
+			if (found)
+				anchor = (cx, cy);
+
+			_radialMenu.ShowMenu(menuItems, anchor, currentDisplayCode);
+			int queuedSteps = _pendingNavSteps;
+			_pendingNavSteps = 0;
+			for (int i = 0; i < queuedSteps; i++)
+				_radialMenu.NextItem();
 		}
 
 		internal static List<string> BuildOrderedLayouts(List<string> sanitizedLoop, string? currentLayoutName) {
@@ -509,19 +882,29 @@ namespace Switcher {
 		}
 
 		private void HandleHotkeyCanceled() {
-			Dispatcher.InvokeAsync(() => _radialMenu?.HideMenu());
+			Dispatcher.InvokeAsync(() => {
+				CancelPendingHotkeySession();
+				_radialMenu?.HideMenu();
+			});
 		}
 
 		private void HandleHotkeyReleased() {
 			Dispatcher.InvokeAsync(() => {
-				if (_radialMenu == null || !_radialMenu.IsMenuOpen)
+				bool wasActive = _isHotkeySessionActive;
+				string? pendingDefault = _pendingDefaultLayout;
+				CancelPendingHotkeySession();
+
+				if (_radialMenu != null && _radialMenu.IsMenuOpen) {
+					string? targetLayout = _radialMenu.SelectedLayoutName;
+					_radialMenu.HideMenu();
+
+					if (!string.IsNullOrEmpty(targetLayout))
+						_ = ExecuteSwitchAsync(targetLayout);
 					return;
+				}
 
-				string? targetLayout = _radialMenu.SelectedLayoutName;
-				_radialMenu.HideMenu();
-
-				if (!string.IsNullOrEmpty(targetLayout))
-					_ = ExecuteSwitchAsync(targetLayout);
+				if (wasActive && !string.IsNullOrEmpty(pendingDefault))
+					_ = ExecuteSwitchAsync(pendingDefault);
 			});
 		}
 
@@ -552,13 +935,22 @@ namespace Switcher {
 			if (_isCapturingMain || _isCapturingNav || _keyboardHook?.IsPaused == true)
 				return;
 
-			StatusLabel.Text = GetStatusTextForOutcome(outcome);
+			BadgeTone tone = outcome switch {
+				SwitchOutcome.Switched => BadgeTone.Success,
+				SwitchOutcome.Failed or SwitchOutcome.ElevatedWindow => BadgeTone.Error,
+				SwitchOutcome.NoSelection or SwitchOutcome.CopyTimeout or SwitchOutcome.ClipboardBusy or SwitchOutcome.ModifiersTimeout => BadgeTone.Warning,
+				_ => BadgeTone.Neutral
+			};
+			SetStatus(GetStatusTextForOutcome(outcome), tone);
 
 			if (outcome == SwitchOutcome.ElevatedWindow && !_elevatedNoticeShown) {
 				_elevatedNoticeShown = true;
 				MyNotifyIcon.ShowNotification(
 					"Switcher",
-					"Cannot switch text in an elevated (Administrator) window unless Switcher also runs as Administrator."
+					T(
+						"Cannot switch text in an elevated (Administrator) window unless Switcher also runs as Administrator.",
+						"Нельзя конвертировать текст в окне с правами администратора, пока Switcher не запущен от имени администратора."
+					)
 				);
 			}
 		}
@@ -578,34 +970,28 @@ namespace Switcher {
 			};
 		}
 
-		private void MyNotifyIcon_TrayMouseDoubleClick(object sender, RoutedEventArgs e) {
-			ToggleWindowVisibility();
-		}
-
-		private void MenuItem_Settings_Click(object sender, RoutedEventArgs e) {
-			ShowAndActivate();
-		}
-
-		private void MenuItem_Pause_Click(object sender, RoutedEventArgs e) {
+		private void TogglePause() {
 			if (_keyboardHook == null)
 				return;
 
 			bool paused = !_keyboardHook.IsPaused;
 			_keyboardHook.IsPaused = paused;
-			PauseMenuItem.Header = paused ? "Resume" : "Pause";
-			MyNotifyIcon.ToolTipText = paused ? "Switcher (Paused)" : "Switcher";
+			RebuildTrayContextMenu();
 
 			if (!_isCapturingMain && !_isCapturingNav)
-				StatusLabel.Text = paused ? "Paused" : "Idling...";
+				SetStatus(paused ? T("Paused", "На паузе") : T("Idling", "Ожидание"), paused ? BadgeTone.Warning : BadgeTone.Success);
+
+			if (IsVisible)
+				RebuildUi();
 		}
 
-		private void MenuItem_Exit_Click(object sender, RoutedEventArgs e) {
+		private void ExitApp() {
 			_isExiting = true;
 			Cleanup();
 			Application.Current.Shutdown();
 		}
 
-		private void ToggleWindowVisibility() {
+		private void MyNotifyIcon_TrayMouseDoubleClick(object sender, RoutedEventArgs e) {
 			if (IsVisible)
 				Hide();
 			else
@@ -613,6 +999,14 @@ namespace Switcher {
 		}
 
 		public void ShowAndActivate() {
+			ApplyAppearanceAndLocale();
+			if (_page == SettingsPage.Wheel && _layoutConverter?.ReloadIfSystemLayoutsChanged() == true)
+				_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
+			if (_page == SettingsPage.Excluded)
+				_runningApps = EnumerateOpenWindowApps();
+
+			RebuildTrayContextMenu();
+			RebuildUi();
 			Show();
 			WindowState = WindowState.Normal;
 			Activate();

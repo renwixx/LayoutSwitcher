@@ -50,7 +50,8 @@ namespace Switcher.Services {
 		private readonly HashSet<int> _pressedKeys = [];
 		private readonly HashSet<int> _eatenKeys = [];
 		private readonly HashSet<int> _suppressedUntilUp = [];
-		private HashSet<int> _normalizedHotkey = [];
+		private HashSet<int> _activeHotkey = [];
+		private bool _distinguishLeftRight;
 
 		private AppConfig _config = new();
 		private CancellationTokenSource? _listenCts;
@@ -169,7 +170,12 @@ namespace Switcher.Services {
 		public void SetConfig(AppConfig config) {
 			lock (_stateLock) {
 				_config = config;
-				_normalizedHotkey = _config.HotkeyKeys?.Select(NormalizeKey).ToHashSet() ?? [];
+				_distinguishLeftRight = config.DistinguishLeftRightModifiers;
+				_activeHotkey = _config.HotkeyKeys == null
+					? []
+					: (_distinguishLeftRight
+						? _config.HotkeyKeys.ToHashSet()
+						: _config.HotkeyKeys.Select(NormalizeKey).ToHashSet());
 			}
 		}
 
@@ -178,25 +184,50 @@ namespace Switcher.Services {
 				if (_config.HotkeyKeys == null || _config.HotkeyKeys.Count == 0)
 					return null;
 
-				return FormatHotkey(_config.HotkeyKeys);
+				IEnumerable<int> displayKeys = _distinguishLeftRight
+					? _config.HotkeyKeys
+					: _config.HotkeyKeys.Select(NormalizeKey).Distinct();
+				return FormatHotkey(displayKeys);
 			}
 		}
 
 		public bool OverlapsMainHotkey(int vk) {
 			lock (_stateLock)
-				return _normalizedHotkey.Contains(NormalizeKey(vk));
+				return _activeHotkey.Any(k => KeysMatch(k, vk, _distinguishLeftRight) || KeysMatch(vk, k, _distinguishLeftRight));
 		}
 
-		public static bool HotkeyContainsKey(IEnumerable<int>? hotkey, int? key) {
+		public static bool HotkeyContainsKey(IEnumerable<int>? hotkey, int? key, bool distinguishLeftRight = false) {
 			if (hotkey == null || !key.HasValue)
 				return false;
 
-			int target = NormalizeKey(key.Value);
+			int target = key.Value;
 			foreach (int k in hotkey) {
-				if (NormalizeKey(k) == target)
+				if (KeysMatch(k, target, distinguishLeftRight) || KeysMatch(target, k, distinguishLeftRight))
 					return true;
 			}
 			return false;
+		}
+
+		internal static bool KeysMatch(int configuredKey, int incomingVk, bool distinguishLeftRight) {
+			if (!distinguishLeftRight)
+				return NormalizeKey(configuredKey) == NormalizeKey(incomingVk);
+
+			if (configuredKey == incomingVk)
+				return true;
+
+			// Generic Ctrl/Shift/Alt saved before enabling L/R distinction still matches both sides.
+			return configuredKey is 0x10 or 0x11 or 0x12 && NormalizeKey(incomingVk) == configuredKey;
+		}
+
+		internal static bool IsValidHotkeySequence(IReadOnlyCollection<int>? keys, bool distinguishLeftRight) {
+			if (keys == null || keys.Count == 0)
+				return false;
+
+			int distinctCount = distinguishLeftRight
+				? keys.Distinct().Count()
+				: keys.Select(NormalizeKey).Distinct().Count();
+
+			return distinctCount >= 2 || (distinctCount == 1 && IsAllowedSingleHotkey(keys.First()));
 		}
 
 		public void StartCapturing(bool singleKey = false) {
@@ -293,10 +324,8 @@ namespace Switcher.Services {
 			}, token);
 		}
 
-		private bool IsValidCapturedHotkeyLocked() {
-			return _capturedVkCodes.Count >= 2 ||
-				(_capturedVkCodes.Count == 1 && IsAllowedSingleHotkey(_capturedVkCodes[0]));
-		}
+		private bool IsValidCapturedHotkeyLocked() =>
+			IsValidHotkeySequence(_capturedVkCodes, _distinguishLeftRight);
 
 		private static bool IsAllowedSingleHotkey(int vk) {
 			return vk is 0x14 or 0x13 or 0x91 or 0x2D or (>= 0x70 and <= 0x87);
@@ -370,6 +399,7 @@ namespace Switcher.Services {
 							StopCapturingLocked(notify: true, out notifyStop);
 						} else {
 							_capturedVkCodes.Clear();
+							displayUpdate = "";
 						}
 					}
 
@@ -395,12 +425,13 @@ namespace Switcher.Services {
 							fireSingleCleared = true;
 							StopCapturingLocked(notify: true, out notifyStop);
 						} else {
-							if (!_capturedVkCodes.Contains(vkCode) && _capturedVkCodes.Count < 5) {
-								_capturedVkCodes.Add(vkCode);
+							int capturedVk = _distinguishLeftRight ? vkCode : NormalizeKey(vkCode);
+							if (!_capturedVkCodes.Contains(capturedVk) && _capturedVkCodes.Count < 5) {
+								_capturedVkCodes.Add(capturedVk);
 								displayUpdate = FormatHotkey(_capturedVkCodes);
 
 								if (_captureSingle) {
-									fireSingleCaptured = vkCode;
+									fireSingleCaptured = capturedVk;
 									StopCapturingLocked(notify: true, out notifyStop);
 								} else if (_capturedVkCodes.Count >= 5) {
 									fireHotkeyCaptured = [.. _capturedVkCodes];
@@ -413,11 +444,11 @@ namespace Switcher.Services {
 						}
 					} else if (!_isPaused) {
 						if (_isHotkeyHeld) {
-							if (_config.NavigationKey.HasValue && NormalizeKey(vkCode) == NormalizeKey(_config.NavigationKey.Value)) {
+							if (_config.NavigationKey.HasValue && KeysMatch(_config.NavigationKey.Value, vkCode, _distinguishLeftRight)) {
 								_eatenKeys.Add(vkCode);
 								fireNav = true;
 								eatKey = true;
-							} else if (_normalizedHotkey.Contains(NormalizeKey(vkCode))) {
+							} else if (_activeHotkey.Any(k => KeysMatch(k, vkCode, _distinguishLeftRight))) {
 								if (!IsModifierKey(vkCode)) {
 									_eatenKeys.Add(vkCode);
 									eatKey = true;
@@ -431,12 +462,10 @@ namespace Switcher.Services {
 									eatKey = true;
 								}
 							}
-						} else if (_normalizedHotkey.Count > 0 && IsHotkeyExactMatchLocked()) {
+						} else if (_activeHotkey.Count > 0 && IsHotkeyExactMatchLocked()) {
 							_isHotkeyHeld = true;
 							fireHeld = true;
-							sendMenuMask = _normalizedHotkey.Contains(0x12) ||
-								_normalizedHotkey.Contains(0x5B) ||
-								_normalizedHotkey.Contains(0x5C);
+							sendMenuMask = _activeHotkey.Any(k => NormalizeKey(k) is 0x12 or 0x5B or 0x5C);
 
 							if (!IsModifierKey(vkCode)) {
 								_eatenKeys.Add(vkCode);
@@ -488,13 +517,13 @@ namespace Switcher.Services {
 		}
 
 		private bool IsHotkeyStillHeldLocked() {
-			if (_normalizedHotkey.Count == 0)
+			if (_activeHotkey.Count == 0)
 				return false;
 
-			foreach (var key in _normalizedHotkey) {
+			foreach (int key in _activeHotkey) {
 				bool isFound = false;
-				foreach (var pk in _pressedKeys) {
-					if (NormalizeKey(pk) == key) {
+				foreach (int pk in _pressedKeys) {
+					if (KeysMatch(key, pk, _distinguishLeftRight)) {
 						isFound = true;
 						break;
 					}
@@ -511,8 +540,16 @@ namespace Switcher.Services {
 			if (!IsHotkeyStillHeldLocked())
 				return false;
 
-			foreach (var pk in _pressedKeys) {
-				if (!_normalizedHotkey.Contains(NormalizeKey(pk)))
+			foreach (int pk in _pressedKeys) {
+				bool matched = false;
+				foreach (int key in _activeHotkey) {
+					if (KeysMatch(key, pk, _distinguishLeftRight)) {
+						matched = true;
+						break;
+					}
+				}
+
+				if (!matched)
 					return false;
 			}
 
@@ -716,9 +753,7 @@ namespace Switcher.Services {
 		private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
 		private static IntPtr SetHook(LowLevelKeyboardProc proc) {
-			using var curProcess = System.Diagnostics.Process.GetCurrentProcess();
-			using var curModule = curProcess.MainModule!;
-			return SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
+			return SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(null), 0);
 		}
 
 		[StructLayout(LayoutKind.Sequential)]
@@ -794,7 +829,7 @@ namespace Switcher.Services {
 		private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
 
 		[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-		private static extern IntPtr GetModuleHandle(string lpModuleName);
+		private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
 		[DllImport("kernel32.dll")]
 		private static extern uint GetCurrentThreadId();

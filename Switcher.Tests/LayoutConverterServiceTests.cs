@@ -1465,6 +1465,147 @@ namespace Switcher.Tests {
 			Assert.Equal("іїє'₴ґҐ", converter.ConvertToTarget("s]'`~\\|", "ukrainian", out _, ["english", "ukrainian"], "english"));
 		}
 
+		[Fact]
+		public void ReloadIfSystemLayoutsChanged_UnchangedHkls_ReturnsFalse() {
+			// Given
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(new IntPtr(0x04090409), FakeSystemLayoutProvider.CreateAsciiIdentityMap());
+			var converter = new LayoutConverterService([CreateBaseEnglishLayout()], provider);
+
+			// When
+			bool actualReloaded = converter.ReloadIfSystemLayoutsChanged();
+
+			// Then
+			Assert.False(actualReloaded);
+		}
+
+		[Fact]
+		public void ReloadIfSystemLayoutsChanged_NewSystemHklInstalled_ReloadsAndRegistersLayout() {
+			// Given
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(new IntPtr(0x04090409), FakeSystemLayoutProvider.CreateAsciiIdentityMap());
+			var converter = new LayoutConverterService([CreateBaseEnglishLayout()], provider);
+			Assert.DoesNotContain("french", converter.AvailableLayouts);
+
+			IntPtr frenchHkl = new(0x040C040C);
+			provider.AddLayout(frenchHkl, FakeSystemLayoutProvider.CreateAsciiIdentityMap(('q', 'a'), ('a', 'q')));
+
+			// When
+			bool actualReloaded = converter.ReloadIfSystemLayoutsChanged();
+			bool actualSecondReload = converter.ReloadIfSystemLayoutsChanged();
+
+			// Then
+			Assert.True(actualReloaded);
+			Assert.False(actualSecondReload);
+			Assert.Contains("french", converter.AvailableLayouts);
+			Assert.Equal("french", converter.GetLayoutNameByHkl(frenchHkl));
+		}
+
+		[Fact]
+		public void ReloadIfSystemLayoutsChanged_DynamicSystemLayoutsDisabled_ReturnsFalse() {
+			// Given
+			var converter = new LayoutConverterService([CreateBaseEnglishLayout()]);
+
+			// When
+			bool actualReloaded = converter.ReloadIfSystemLayoutsChanged();
+
+			// Then
+			Assert.False(actualReloaded);
+		}
+
+		[Fact]
+		public void ConvertToTarget_AltGrExtraCharsInGermanLayout_RecognizesGermanAndPreservesAltGrSymbols() {
+			// Given: German layout with '@' and '€' on AltGr (ExtraChars, not BaseToLayout/LayoutToBase)
+			IntPtr enHkl = new(0x04090409);
+			IntPtr deHkl = new(0x04070407);
+			IntPtr ruHkl = new(0x04190419);
+
+			var enMap = FakeSystemLayoutProvider.CreateAsciiIdentityMap(('@', '@'), ('.', '.'));
+			var deMap = FakeSystemLayoutProvider.CreateAsciiIdentityMap(('y', 'z'), ('z', 'y'), ('[', 'ü'), ('@', '"'), ('.', '.'));
+			var ruMap = FakeSystemLayoutProvider.CreateAsciiIdentityMap(
+				('g', 'п'), ('h', 'р'), ('b', 'и'), ('d', 'в'), ('t', 'е'), ('n', 'т'),
+				('@', '"'), ('.', 'ю')
+			);
+
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(enHkl, enMap)
+				.AddLayout(deHkl, deMap, extraChars: ['@', '€', '\\'])
+				.AddLayout(ruHkl, ruMap);
+
+			var converter = new LayoutConverterService(
+				[
+					CreateBaseEnglishLayout(),
+					new() { Name = "german", DisplayCode = "DE", Parent = "english", LangIds = [0x0407] },
+					new() { Name = "russian", DisplayCode = "RU", Parent = "english", LangIds = [0x0419] }
+				],
+				provider
+			);
+
+			// When: "ü@" is already German (AltGr '@' must not give English a unique-char advantage over 'ü')
+			string actualGermanUnchanged = converter.ConvertToTarget("ü@", "german", out _, ["english", "german"], "english");
+			// And: German text containing AltGr '@' converted to Russian preserves '@' instead of mapping to Russian '"'
+			string actualWithPreservedAt = converter.ConvertToTarget("gh@b", "russian", out _, ["english", "german", "russian"], "german");
+
+			// Then
+			Assert.Equal("ü@", actualGermanUnchanged);
+			Assert.Equal("пр@и", actualWithPreservedAt);
+		}
+
+		[Fact]
+		public void ConvertToTarget_IsoOem102PuaBaseCharMissingFromTarget_PreservesOriginalCharacterInsteadOfLeakingPua() {
+			// Given: German has ISO OEM_102 ('\uE056' -> '<'), English does not have '\uE056'
+			IntPtr enHkl = new(0x04090409);
+			IntPtr deHkl = new(0x04070407);
+			var enMap = FakeSystemLayoutProvider.CreateAsciiIdentityMap();
+			var deMap = FakeSystemLayoutProvider.CreateAsciiIdentityMap(('\uE056', '<'), ('[', 'ü'));
+
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(enHkl, enMap)
+				.AddLayout(deHkl, deMap);
+
+			var converter = new LayoutConverterService(
+				[
+					CreateBaseEnglishLayout(),
+					new() { Name = "german", DisplayCode = "DE", Parent = "english", LangIds = [0x0407] }
+				],
+				provider
+			);
+
+			// When
+			string actualConverted = converter.ConvertToTarget("<ü", "english", out _, ["english", "german"], "german");
+
+			// Then: '<' is preserved (not turned into PUA '\uE056'), while 'ü' converts to '['
+			Assert.Equal("<[", actualConverted);
+		}
+
+		[Fact]
+		public void Reload_ToggleDynamicSystemLayouts_UpdatesIsSystemLayoutAndDynamicEntries() {
+			// Given
+			IntPtr enHkl = new(0x04090409);
+			IntPtr frHkl = new(0x040C040C);
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(enHkl, FakeSystemLayoutProvider.CreateAsciiIdentityMap())
+				.AddLayout(frHkl, FakeSystemLayoutProvider.CreateAsciiIdentityMap(('q', 'a'), ('a', 'q')));
+			var converter = new LayoutConverterService([CreateBaseEnglishLayout()], provider);
+
+			Assert.True(converter.IsSystemLayout("english"));
+			Assert.True(converter.IsSystemLayout("french"));
+
+			// When: disable dynamic layouts
+			converter.Reload(loadSystemLayouts: false);
+
+			// Then
+			Assert.False(converter.IsSystemLayout("english"));
+			Assert.DoesNotContain("french", converter.AvailableLayouts);
+
+			// When: re-enable dynamic layouts
+			converter.Reload(loadSystemLayouts: true);
+
+			// Then
+			Assert.True(converter.IsSystemLayout("english"));
+			Assert.True(converter.IsSystemLayout("french"));
+		}
+
 		#endregion
 	}
 }

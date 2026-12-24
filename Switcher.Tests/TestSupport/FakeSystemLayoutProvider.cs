@@ -3,7 +3,7 @@ using Switcher.Services;
 namespace Switcher.Tests.TestSupport {
 	internal sealed class FakeSystemLayoutProvider : ISystemLayoutProvider {
 		private readonly List<IntPtr> _hkls = [];
-		private readonly Dictionary<IntPtr, (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase)> _maps = [];
+		private readonly Dictionary<IntPtr, (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase, HashSet<char> ExtraChars)> _maps = [];
 		private readonly Dictionary<IntPtr, string?> _variants = [];
 
 		public Exception? EnumerateException { get; set; }
@@ -11,14 +11,16 @@ namespace Switcher.Tests.TestSupport {
 		public FakeSystemLayoutProvider AddLayout(
 			IntPtr hkl,
 			Dictionary<char, char> baseToLayout,
-			string? variantName = null
+			string? variantName = null,
+			IEnumerable<char>? extraChars = null
 		) {
 			_hkls.Add(hkl);
 			var layoutToBase = new Dictionary<char, char>(baseToLayout.Count);
 			foreach (var kvp in baseToLayout)
 				layoutToBase.TryAdd(kvp.Value, kvp.Key);
 
-			_maps[hkl] = (baseToLayout, layoutToBase);
+			HashSet<char> extras = extraChars != null ? [.. extraChars] : [];
+			_maps[hkl] = (baseToLayout, layoutToBase, extras);
 			_variants[hkl] = variantName;
 			return this;
 		}
@@ -43,8 +45,8 @@ namespace Switcher.Tests.TestSupport {
 			return [.. _hkls];
 		}
 
-		public (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase) ExtractHklCharacterMap(IntPtr hkl) =>
-			_maps.TryGetValue(hkl, out var map) ? map : ([], []);
+		public (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase, HashSet<char> ExtraChars) ExtractHklCharacterMap(IntPtr hkl) =>
+			_maps.TryGetValue(hkl, out var map) ? map : ([], [], []);
 
 		public string? ResolveLayoutVariantName(IntPtr hkl, ushort langId) =>
 			_variants.TryGetValue(hkl, out string? name) ? name : null;

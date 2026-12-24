@@ -25,6 +25,8 @@ namespace Switcher.Tests {
 			Assert.True(actualConfig.UseDynamicSystemLayouts);
 			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 			Assert.Equal(200, actualConfig.PasteRestoreDelayMs);
+			Assert.Equal(150, actualConfig.WheelDelayMs);
+			Assert.False(actualConfig.DistinguishLeftRightModifiers);
 			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
 			Assert.Equal(AppConfig.DefaultExcludedProcesses, actualConfig.ExcludedProcesses);
 		}
@@ -50,6 +52,8 @@ namespace Switcher.Tests {
 			Assert.True(actualConfig.UseDynamicSystemLayouts);
 			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 			Assert.Equal(200, actualConfig.PasteRestoreDelayMs);
+			Assert.Equal(150, actualConfig.WheelDelayMs);
+			Assert.False(actualConfig.DistinguishLeftRightModifiers);
 			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
 			Assert.Equal(AppConfig.DefaultExcludedProcesses, actualConfig.ExcludedProcesses);
 		}
@@ -68,6 +72,8 @@ namespace Switcher.Tests {
 				UseDynamicSystemLayouts = false,
 				CopyTimeoutMs = 800,
 				PasteRestoreDelayMs = 350,
+				WheelDelayMs = 220,
+				DistinguishLeftRightModifiers = true,
 				LayoutLoop = ["english", "ukrainian"],
 				ExcludedProcesses = ["cmd", "wt"]
 			};
@@ -87,6 +93,8 @@ namespace Switcher.Tests {
 			Assert.False(actualConfig.UseDynamicSystemLayouts);
 			Assert.Equal(800, actualConfig.CopyTimeoutMs);
 			Assert.Equal(350, actualConfig.PasteRestoreDelayMs);
+			Assert.Equal(220, actualConfig.WheelDelayMs);
+			Assert.True(actualConfig.DistinguishLeftRightModifiers);
 			Assert.Equal(["english", "ukrainian"], actualConfig.LayoutLoop);
 			Assert.Equal(["cmd", "wt"], actualConfig.ExcludedProcesses);
 		}
@@ -192,6 +200,48 @@ namespace Switcher.Tests {
 
 			// Then
 			Assert.Equal(expectedDelayMs, actualConfig.PasteRestoreDelayMs);
+		}
+
+		[Theory]
+		[InlineData(-10, 0)]
+		[InlineData(0, 0)]
+		[InlineData(150, 150)]
+		[InlineData(1000, 1000)]
+		[InlineData(1001, 1000)]
+		public void Load_WheelDelayBoundary_ClampsWithinAllowedRange(int configuredDelayMs, int expectedDelayMs) {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", $"wheelDelayMs: {configuredDelayMs}");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Equal(expectedDelayMs, actualConfig.WheelDelayMs);
+		}
+
+		[Theory]
+		[InlineData("DARK", "RU", "dark", "ru")]
+		[InlineData(" light ", " en ", "light", "en")]
+		[InlineData("invalid", "fr", "system", "system")]
+		[InlineData("", null, "system", "system")]
+		public void Load_ThemeAndLanguageNormalization_ClampsToAllowedOptionsOrSystem(
+			string rawTheme,
+			string? rawLanguage,
+			string expectedTheme,
+			string expectedLanguage
+		) {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string langLine = rawLanguage == null ? "language: null" : $"language: \"{rawLanguage}\"";
+			string configPath = temp.WriteFile("config.yaml", $"theme: \"{rawTheme}\"\n{langLine}\n");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Equal(expectedTheme, actualConfig.Theme);
+			Assert.Equal(expectedLanguage, actualConfig.Language);
 		}
 
 		[Theory]
@@ -468,6 +518,109 @@ namespace Switcher.Tests {
 			// Then
 			Assert.False(actualSaved);
 			Assert.False(File.Exists(nestedDir + ".tmp"));
+		}
+
+		[Fact]
+		public void Load_InvalidDuplicateAndExcessHotkeyKeys_FiltersDeduplicatesAndCapsToFive() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", """
+				hotkeyKeys:
+				  - 0
+				  - -5
+				  - 162
+				  - 162
+				  - 65
+				  - 66
+				  - 67
+				  - 68
+				  - 69
+				  - 999
+				""");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Equal([17, 65, 66, 67, 68], actualConfig.HotkeyKeys);
+		}
+
+		[Fact]
+		public void Load_LeftAndRightSameModifierWithDefaultMode_CollapsesAndClearsInvalidSingleModifier() {
+			// Given: LCtrl (162) + RCtrl (163) with default distinguishLeftRightModifiers=false
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", """
+				hotkeyKeys:
+				  - 162
+				  - 163
+				""");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Null(actualConfig.HotkeyKeys);
+		}
+
+		[Fact]
+		public void Load_LeftAndRightModifiersWithDistinguishEnabled_PreservesSidesAndAllowsOppositeSideNavKey() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", """
+				distinguishLeftRightModifiers: true
+				hotkeyKeys:
+				  - 162
+				  - 81
+				navigationKey: 163
+				""");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.True(actualConfig.DistinguishLeftRightModifiers);
+			Assert.Equal([162, 81], actualConfig.HotkeyKeys);
+			Assert.Equal(163, actualConfig.NavigationKey);
+		}
+
+		[Fact]
+		public void Load_AllInvalidHotkeyKeys_NormalizesToNull() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", """
+				hotkeyKeys:
+				  - 0
+				  - -1
+				  - 255
+				""");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Null(actualConfig.HotkeyKeys);
+		}
+
+		[Theory]
+		[InlineData(0)]
+		[InlineData(-10)]
+		[InlineData(255)]
+		[InlineData(163)] // RCtrl overlaps LCtrl (162) in hotkeyKeys
+		public void Load_InvalidOrOverlappingNavigationKey_ClearsNavigationKey(int navKey) {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", $"""
+				hotkeyKeys:
+				  - 162
+				  - 81
+				navigationKey: {navKey}
+				""");
+
+			// When
+			AppConfig actualConfig = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Null(actualConfig.NavigationKey);
 		}
 
 		[Theory]

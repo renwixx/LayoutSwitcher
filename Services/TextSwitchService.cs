@@ -39,7 +39,7 @@ namespace Switcher.Services {
 		IntPtr GetKeyboardLayout(uint threadId);
 		IntPtr[] GetKeyboardLayoutList();
 		bool PostInputLangChangeRequest(IntPtr hwnd, IntPtr hkl);
-		bool TryGetCaretScreenPosition(out int screenX, out int screenY);
+		Task<(bool Found, int X, int Y)> TryGetCaretScreenPositionAsync();
 		Task<UiaSelectionState> CheckSelectionViaUiaAsync(uint targetPid, int timeoutMs);
 		uint GetClipboardSequenceNumber();
 		IntPtr GetOpenClipboardWindow();
@@ -77,8 +77,8 @@ namespace Switcher.Services {
 			return _layoutConverter.GetLayoutNameByHkl(layout);
 		}
 
-		public bool TryGetCaretScreenPosition(out int screenX, out int screenY) =>
-			_platform.TryGetCaretScreenPosition(out screenX, out screenY);
+		public Task<(bool Found, int X, int Y)> TryGetCaretScreenPositionAsync() =>
+			_platform.TryGetCaretScreenPositionAsync();
 
 		public async Task<SwitchOutcome> SwitchToSpecificLayoutAsync(
 			string targetLayoutName,
@@ -190,9 +190,12 @@ namespace Switcher.Services {
 				LogService.Error("Error during text switch", ex);
 				return SwitchOutcome.Failed;
 			} finally {
-				if (clipboardTouched && oldClipboardData != null) {
+				if (clipboardTouched) {
 					await WaitForClipboardUnlockedAsync(maxWaitMs: 100);
-					await RestoreClipboardWithRetryAsync(oldClipboardData);
+					if (oldClipboardData != null)
+						await RestoreClipboardWithRetryAsync(oldClipboardData);
+					else
+						await ClearClipboardWithRetryAsync();
 				}
 				_switchLock.Release();
 			}
@@ -511,13 +514,10 @@ namespace Switcher.Services {
 			public bool PostInputLangChangeRequest(IntPtr hwnd, IntPtr hkl) =>
 				PostMessage(hwnd, WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, hkl);
 
-			public bool TryGetCaretScreenPosition(out int screenX, out int screenY) {
-				screenX = 0;
-				screenY = 0;
-
+			public async Task<(bool Found, int X, int Y)> TryGetCaretScreenPositionAsync() {
 				IntPtr foreground = TextSwitchService.GetForegroundWindow();
 				if (foreground == IntPtr.Zero)
-					return false;
+					return (false, 0, 0);
 
 				uint threadId = GetWindowThreadProcessId(foreground, out uint pid);
 				var guiInfo = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
@@ -525,26 +525,21 @@ namespace Switcher.Services {
 					bool hasSize = guiInfo.rcCaret.right > guiInfo.rcCaret.left || guiInfo.rcCaret.bottom > guiInfo.rcCaret.top;
 					if (hasSize) {
 						var pt = new POINT { X = guiInfo.rcCaret.left, Y = guiInfo.rcCaret.bottom };
-						if (ClientToScreen(guiInfo.hwndCaret, ref pt)) {
-							screenX = pt.X;
-							screenY = pt.Y;
-							return true;
-						}
+						if (ClientToScreen(guiInfo.hwndCaret, ref pt))
+							return (true, pt.X, pt.Y);
 					}
 				}
 
 				// Fallback for modern editors (WPF, Edge, Chrome, Electron) that do not expose Win32 caret.
 				try {
 					var task = Task.Run(() => TryGetUiaSelectionPoint(pid));
-					if (task.Wait(80) && task.Result is { } uiaPt) {
-						screenX = uiaPt.X;
-						screenY = uiaPt.Y;
-						return true;
-					}
+					var completed = await Task.WhenAny(task, Task.Delay(80));
+					if (completed == task && await task is { } uiaPt)
+						return (true, uiaPt.X, uiaPt.Y);
 				} catch (Exception) {
 				}
 
-				return false;
+				return (false, 0, 0);
 			}
 
 			public async Task<UiaSelectionState> CheckSelectionViaUiaAsync(uint targetPid, int timeoutMs) {

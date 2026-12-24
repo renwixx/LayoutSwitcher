@@ -115,9 +115,36 @@ namespace Switcher.Services {
 			}
 		}
 
-		private static AppConfig Normalize(AppConfig config) {
+		internal static AppConfig Normalize(AppConfig config) {
 			config.CopyTimeoutMs = Math.Clamp(config.CopyTimeoutMs, 100, 5000);
 			config.PasteRestoreDelayMs = Math.Clamp(config.PasteRestoreDelayMs, 50, 3000);
+			config.WheelDelayMs = Math.Clamp(config.WheelDelayMs, 0, 1000);
+			config.Theme = NormalizeChoice(config.Theme, "system", "dark", "light");
+			config.Language = NormalizeChoice(config.Language, "system", "en", "ru");
+
+			if (config.HotkeyKeys != null) {
+				IEnumerable<int> keys = config.HotkeyKeys.Where(vk => vk is >= 1 and <= 0xFE);
+				if (!config.DistinguishLeftRightModifiers)
+					keys = keys.Select(KeyboardHookService.NormalizeKey);
+
+				var validKeys = keys.Distinct().Take(5).ToList();
+				config.HotkeyKeys = KeyboardHookService.IsValidHotkeySequence(validKeys, config.DistinguishLeftRightModifiers)
+					? validKeys
+					: null;
+			}
+
+			if (config.NavigationKey is < 1 or > 0xFE) {
+				config.NavigationKey = null;
+			} else if (config.NavigationKey.HasValue) {
+				int navKey = config.DistinguishLeftRightModifiers
+					? config.NavigationKey.Value
+					: KeyboardHookService.NormalizeKey(config.NavigationKey.Value);
+				config.NavigationKey = KeyboardHookService.HotkeyContainsKey(
+					config.HotkeyKeys,
+					navKey,
+					config.DistinguishLeftRightModifiers
+				) ? null : navKey;
+			}
 
 			if (config.LayoutLoop == null || config.LayoutLoop.Count < 2)
 				config.LayoutLoop = ["english", "russian"];
@@ -140,6 +167,16 @@ namespace Switcher.Services {
 					.ToList();
 
 			return config;
+		}
+
+		private static string NormalizeChoice(string? value, params string[] allowed) {
+			string clean = value?.Trim().ToLowerInvariant() ?? "";
+			foreach (string option in allowed) {
+				if (clean == option)
+					return option;
+			}
+
+			return allowed[0];
 		}
 
 		public static string NormalizeProcessName(string name) {

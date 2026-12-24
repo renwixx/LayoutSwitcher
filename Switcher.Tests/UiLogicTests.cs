@@ -1,5 +1,6 @@
 using Switcher.Models;
 using Switcher.Services;
+using Switcher.UI;
 using Xunit;
 
 namespace Switcher.Tests {
@@ -143,6 +144,26 @@ namespace Switcher.Tests {
 			Assert.False(actualClearNav);
 		}
 
+		[Theory]
+		[InlineData("0", 150, 0)]
+		[InlineData(" 250 ", 150, 250)]
+		[InlineData("1500", 150, 1000)]
+		[InlineData("-50", 150, 0)]
+		[InlineData("abc", 150, 150)]
+		[InlineData("", 1200, 1000)]
+		[InlineData(null, -5, 0)]
+		public void ParseWheelDelayMs_VariousInputs_ReturnsClampedValueOrClampedFallback(
+			string? raw,
+			int fallback,
+			int expectedDelayMs
+		) {
+			// When
+			int actualDelayMs = MainWindow.ParseWheelDelayMs(raw, fallback);
+
+			// Then
+			Assert.Equal(expectedDelayMs, actualDelayMs);
+		}
+
 		#endregion
 
 		#region RadialMenuWindow Pure Helpers
@@ -180,14 +201,14 @@ namespace Switcher.Tests {
 		}
 
 		[Theory]
-		[InlineData(0, -50, 0)]  // 0 deg (top)
-		[InlineData(50, 0, 1)]   // 90 deg (right)
-		[InlineData(0, 50, 2)]   // 180 deg (bottom)
-		[InlineData(-50, 0, 3)]  // 270 deg (left)
-		[InlineData(20, -40, 0)] // Top-right
-		[InlineData(40, 20, 1)]  // Bottom-right
-		[InlineData(-20, 40, 2)] // Bottom-left
-		[InlineData(-40, -20, 3)] // Top-left
+		[InlineData(0, -50, 0)]   // 0 deg (top, center of slice 0: 315..45)
+		[InlineData(50, 0, 1)]    // 90 deg (right, center of slice 1: 45..135)
+		[InlineData(0, 50, 2)]    // 180 deg (bottom, center of slice 2: 135..225)
+		[InlineData(-50, 0, 3)]   // 270 deg (left, center of slice 3: 225..315)
+		[InlineData(20, -40, 0)]  // ~26 deg -> top (slice 0)
+		[InlineData(40, 20, 1)]   // ~117 deg -> right (slice 1)
+		[InlineData(-20, 40, 2)]  // ~207 deg -> bottom (slice 2)
+		[InlineData(-40, -20, 3)] // ~297 deg -> left (slice 3)
 		public void ComputeSliceIndexFromRay_FourSlicesAxialAndDiagonalAngles_SelectsExpectedQuadrant(
 			double dx,
 			double dy,
@@ -203,12 +224,12 @@ namespace Switcher.Tests {
 
 		[Theory]
 		[InlineData(-40, 40, 1, 0)]     // Single slice always selects 0
-		[InlineData(40, 0, 2, 0)]       // 90 deg in 2-slice (0..180) -> slice 0
-		[InlineData(-40, 0, 2, 1)]      // 270 deg in 2-slice (180..360) -> slice 1
-		[InlineData(40, -20, 3, 0)]     // ~63 deg in 3-slice (0..120) -> slice 0
-		[InlineData(0, 50, 3, 1)]       // 180 deg in 3-slice (120..240) -> slice 1
-		[InlineData(-40, -20, 3, 2)]    // ~297 deg in 3-slice (240..360) -> slice 2
-		[InlineData(-1e-14, -50, 4, 3)] // Angle rounding to 360.0 -> clamped to count - 1
+		[InlineData(0, -40, 2, 0)]      // 0 deg in 2-slice (top half: 270..90) -> slice 0
+		[InlineData(0, 40, 2, 1)]       // 180 deg in 2-slice (bottom half: 90..270) -> slice 1
+		[InlineData(0, -40, 3, 0)]      // 0 deg in 3-slice (300..60) -> slice 0
+		[InlineData(40, 25, 3, 1)]      // ~122 deg in 3-slice (60..180) -> slice 1
+		[InlineData(-40, 25, 3, 2)]     // ~238 deg in 3-slice (180..300) -> slice 2
+		[InlineData(-1e-14, -50, 4, 0)] // Angle near 360 deg wraps cleanly to top slice 0
 		public void ComputeSliceIndexFromRay_VariousSliceCountsAndBoundaries_SelectsExpectedSlice(
 			double dx,
 			double dy,
@@ -296,6 +317,34 @@ namespace Switcher.Tests {
 			Assert.Equal(expectedNextIndex, actualNextIndex);
 		}
 
+		[Theory]
+		[InlineData(0, -40, "english")] // top half in 2-slice -> slice 0
+		[InlineData(0, 40, "russian")]  // bottom half in 2-slice -> slice 1
+		[InlineData(10, 0, null)]       // inside innerRadius (20) -> null
+		public void ResolveClickSelection_VariousClickCoordinates_ReturnsExpectedLayoutOrNull(
+			double dxDip,
+			double dyDip,
+			string? expectedLayout
+		) {
+			// Given
+			List<RadialMenuItem> items = [new("english", "EN"), new("russian", "RU")];
+
+			// When
+			string? actualLayout = RadialMenuWindow.ResolveClickSelection(items, dxDip, dyDip, innerRadius: 20);
+
+			// Then
+			Assert.Equal(expectedLayout, actualLayout);
+		}
+
+		[Fact]
+		public void ResolveClickSelection_EmptyItems_ReturnsNull() {
+			// When
+			string? actualLayout = RadialMenuWindow.ResolveClickSelection([], 50, 0, innerRadius: 20);
+
+			// Then
+			Assert.Null(actualLayout);
+		}
+
 		[Fact]
 		public void ItemsEqual_IdenticalLists_ReturnsTrue() {
 			// Given
@@ -339,7 +388,7 @@ namespace Switcher.Tests {
 
 		#endregion
 
-		#region LanguageSettingsWindow Pure Helpers
+		#region Language Loop Helpers
 
 		[Fact]
 		public void PartitionLayouts_ValidLoopWithUnknownUpperCaseAndDuplicates_NormalizesToCanonicalCasingAndDeduplicates() {
@@ -348,7 +397,7 @@ namespace Switcher.Tests {
 			string[] available = ["english", "russian", "german", "ukrainian"];
 
 			// When
-			var (actualActive, actualAvailable) = LanguageSettingsWindow.PartitionLayouts(configuredLoop, available);
+			var (actualActive, actualAvailable) = MainWindow.PartitionLayouts(configuredLoop, available);
 
 			// Then
 			Assert.Equal(["russian", "german"], actualActive);
@@ -361,7 +410,7 @@ namespace Switcher.Tests {
 			string[] available = ["english", "russian"];
 
 			// When
-			var (actualActive, actualAvailable) = LanguageSettingsWindow.PartitionLayouts(null, available);
+			var (actualActive, actualAvailable) = MainWindow.PartitionLayouts(null, available);
 
 			// Then
 			Assert.Empty(actualActive);
@@ -374,7 +423,7 @@ namespace Switcher.Tests {
 			List<string> items = ["english", "russian", "german"];
 
 			// When
-			int actualNewIndex = LanguageSettingsWindow.MoveItemUp(items, 1);
+			int actualNewIndex = MainWindow.MoveItemUp(items, 1);
 
 			// Then
 			Assert.Equal(0, actualNewIndex);
@@ -390,7 +439,7 @@ namespace Switcher.Tests {
 			List<string> items = ["english", "russian", "german"];
 
 			// When
-			int actualIndex = LanguageSettingsWindow.MoveItemUp(items, index);
+			int actualIndex = MainWindow.MoveItemUp(items, index);
 
 			// Then
 			Assert.Equal(index, actualIndex);
@@ -403,7 +452,7 @@ namespace Switcher.Tests {
 			List<string> items = ["english", "russian", "german"];
 
 			// When
-			int actualNewIndex = LanguageSettingsWindow.MoveItemDown(items, 1);
+			int actualNewIndex = MainWindow.MoveItemDown(items, 1);
 
 			// Then
 			Assert.Equal(2, actualNewIndex);
@@ -419,7 +468,7 @@ namespace Switcher.Tests {
 			List<string> items = ["english", "russian", "german"];
 
 			// When
-			int actualIndex = LanguageSettingsWindow.MoveItemDown(items, index);
+			int actualIndex = MainWindow.MoveItemDown(items, index);
 
 			// Then
 			Assert.Equal(index, actualIndex);
@@ -428,7 +477,7 @@ namespace Switcher.Tests {
 
 		#endregion
 
-		#region ExcludedAppsWindow Pure Helpers
+		#region Excluded Apps Helpers
 
 		[Fact]
 		public void TryAddProcess_ValidRawInputWithExeAndSpaces_NormalizesAddsAndReturnsTrue() {
@@ -436,7 +485,7 @@ namespace Switcher.Tests {
 			List<string> items = ["cmd"];
 
 			// When
-			bool actualAdded = ExcludedAppsWindow.TryAddProcess(items, "  PowerShell.EXE  ");
+			bool actualAdded = MainWindow.TryAddProcess(items, "  PowerShell.EXE  ");
 
 			// Then
 			Assert.True(actualAdded);
@@ -452,7 +501,7 @@ namespace Switcher.Tests {
 			List<string> items = ["cmd"];
 
 			// When
-			bool actualAdded = ExcludedAppsWindow.TryAddProcess(items, rawInput);
+			bool actualAdded = MainWindow.TryAddProcess(items, rawInput);
 
 			// Then
 			Assert.False(actualAdded);
@@ -465,7 +514,7 @@ namespace Switcher.Tests {
 			List<string> items = ["cmd"];
 
 			// When
-			bool actualAdded = ExcludedAppsWindow.TryAddProcess(items, "CMD.exe");
+			bool actualAdded = MainWindow.TryAddProcess(items, "CMD.exe");
 
 			// Then
 			Assert.False(actualAdded);
@@ -478,10 +527,105 @@ namespace Switcher.Tests {
 			List<string> items = ["notepad", "customapp"];
 
 			// When
-			ExcludedAppsWindow.ResetToDefaults(items);
+			MainWindow.ResetToDefaults(items);
 
 			// Then
 			Assert.Equal(AppConfig.DefaultExcludedProcesses, items);
+		}
+
+		[Fact]
+		public void FilterRunningApps_ExcludesConfiguredDeduplicatesAndSortsAlphabetically() {
+			// Given
+			RunningAppInfo[] running = [
+				new("Notepad.exe", "  notes.txt  "),
+				new("Code", "MainWindow.xaml"),
+				new("code.EXE", "Second Window"),
+				new("WT", "Windows Terminal"),
+				new("   ", "Empty Proc"),
+				new("chrome", "GitHub")
+			];
+			string[] excluded = ["wt.exe", "CHROME"];
+
+			// When
+			List<RunningAppInfo> actualApps = MainWindow.FilterRunningApps(running, excluded);
+
+			// Then
+			Assert.Equal(
+				[
+					new RunningAppInfo("code", "MainWindow.xaml"),
+					new RunningAppInfo("notepad", "notes.txt")
+				],
+				actualApps
+			);
+		}
+
+		[Theory]
+		[InlineData("code", "MainWindow.xaml", "code — MainWindow.xaml")]
+		[InlineData("notepad", "   ", "notepad")]
+		public void RunningAppInfo_ToString_FormatsWithOrWithoutWindowTitle(
+			string processName,
+			string title,
+			string expectedDisplay
+		) {
+			// Given
+			var info = new RunningAppInfo(processName, title);
+
+			// When
+			string actualDisplay = info.ToString();
+
+			// Then
+			Assert.Equal(expectedDisplay, actualDisplay);
+		}
+
+		#endregion
+
+		#region Localization & Theme Helpers
+
+		[Fact]
+		public void Loc_ApplyEnglishAndRussian_TranslatesStringsAndLayoutNames() {
+			// Given
+			UiLanguage original = Loc.Current;
+			try {
+				// When
+				Loc.Apply("en");
+				string actualEn = Loc.T("Settings", "Настройки");
+				string actualEnLayout = Loc.FormatLayoutName("russian");
+
+				Loc.Apply("ru");
+				string actualRu = Loc.T("Settings", "Настройки");
+				string actualRuLayout = Loc.FormatLayoutName("german");
+				string actualFallback = Loc.FormatLayoutName("custom layout");
+
+				// Then
+				Assert.Equal("Settings", actualEn);
+				Assert.Equal("Russian", actualEnLayout);
+				Assert.Equal("Настройки", actualRu);
+				Assert.Equal("Немецкий", actualRuLayout);
+				Assert.Equal("Custom Layout", actualFallback);
+			} finally {
+				Loc.Apply(original == UiLanguage.Russian ? "ru" : "en");
+			}
+		}
+
+		[Fact]
+		public void Theme_ApplyDarkAndLight_SwitchesModeAndIncrementsRevision() {
+			// Given
+			bool originalDark = Theme.IsDark;
+			try {
+				Theme.Apply("dark");
+				int darkRev = Theme.Revision;
+				Assert.True(Theme.IsDark);
+
+				// When
+				Theme.Apply("light");
+				int lightRev = Theme.Revision;
+
+				// Then
+				Assert.False(Theme.IsDark);
+				Assert.True(lightRev > darkRev);
+			} finally {
+				Theme.Apply(originalDark ? "dark" : "light");
+			}
 		}
 
 		#endregion

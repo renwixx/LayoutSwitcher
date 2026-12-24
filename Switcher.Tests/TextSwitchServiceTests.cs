@@ -620,7 +620,7 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_InitialClipboardWasEmpty_SkipsRestoreOnFinish() {
+		public async Task SwitchToSpecificLayoutAsync_InitialClipboardWasEmpty_ClearsClipboardOnFinishWithoutRestore() {
 			// Given
 			var (service, platform) = CreateService();
 			platform.InitialClipboardBackup = null;
@@ -629,9 +629,10 @@ namespace Switcher.Tests {
 			// When
 			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
 
-			// Then
+			// Then: cleared before Ctrl+C and cleared again in finally so clipboard returns to empty state
 			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
 			Assert.Equal(0, platform.RestoreAttempts);
+			Assert.Equal(2, platform.ClearCount);
 		}
 
 		[Fact]
@@ -706,14 +707,14 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void TryGetCaretScreenPosition_DelegatesToPlatformAndReturnsCoordinates() {
+		public async Task TryGetCaretScreenPositionAsync_DelegatesToPlatformAndReturnsCoordinates() {
 			// Given
 			var (service, platform) = CreateService();
 			platform.CaretAvailable = true;
 			platform.CaretPosition = (420, 310);
 
 			// When
-			bool actualFound = service.TryGetCaretScreenPosition(out int actualX, out int actualY);
+			var (actualFound, actualX, actualY) = await service.TryGetCaretScreenPositionAsync();
 
 			// Then
 			Assert.True(actualFound);

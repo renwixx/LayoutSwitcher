@@ -10,7 +10,7 @@ using YamlDotNet.Serialization.NamingConventions;
 namespace Switcher.Services {
 	internal interface ISystemLayoutProvider {
 		IntPtr[] GetInstalledHkls();
-		(Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase) ExtractHklCharacterMap(IntPtr hkl);
+		(Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase, HashSet<char> ExtraChars) ExtractHklCharacterMap(IntPtr hkl);
 		string? ResolveLayoutVariantName(IntPtr hkl, ushort langId);
 	}
 
@@ -21,6 +21,9 @@ namespace Switcher.Services {
 		public List<IntPtr> Hkls { get; set; } = [];
 		public Dictionary<char, char> BaseToLayout { get; set; } = [];
 		public Dictionary<char, char> LayoutToBase { get; set; } = [];
+		public HashSet<char> ExtraChars { get; set; } = [];
+
+		internal bool ContainsChar(char c) => LayoutToBase.ContainsKey(c) || ExtraChars.Contains(c);
 	}
 
 	public class LayoutConverterService {
@@ -89,6 +92,12 @@ namespace Switcher.Services {
 		private CompiledLayout _baseLayout = new();
 
 		private readonly ISystemLayoutProvider _systemLayoutProvider;
+		private bool _loadSystemLayouts;
+		private readonly string? _customPath;
+		private readonly string? _appDataPath;
+		private readonly string? _localPath;
+		private readonly List<LayoutDefinition>? _staticDefinitions;
+		private IntPtr[] _lastSystemHkls = [];
 
 		public IEnumerable<string> AvailableLayouts => _compiledLayouts.Keys;
 		public string BaseLayoutName => _baseLayout.Name;
@@ -106,14 +115,58 @@ namespace Switcher.Services {
 			ISystemLayoutProvider? systemLayoutProvider = null
 		) {
 			_systemLayoutProvider = systemLayoutProvider ?? Win32SystemLayoutProvider.Instance;
+			_loadSystemLayouts = loadSystemLayouts;
+			_customPath = customPath;
+			_appDataPath = appDataPath;
+			_localPath = localPath;
 			LoadAndCompileLayouts(loadSystemLayouts, customPath, appDataPath, localPath);
 		}
 
 		internal LayoutConverterService(List<LayoutDefinition> definitions, ISystemLayoutProvider? systemLayoutProvider = null) {
 			_systemLayoutProvider = systemLayoutProvider ?? Win32SystemLayoutProvider.Instance;
+			_staticDefinitions = definitions;
+			_loadSystemLayouts = systemLayoutProvider != null;
 			Compile(definitions);
-			if (systemLayoutProvider != null)
+			if (_loadSystemLayouts)
 				OverlayInstalledWindowsLayouts();
+		}
+
+		public bool IsSystemLayout(string layoutName) =>
+			_compiledLayouts.TryGetValue(layoutName, out var layout) && layout.Hkls.Count > 0;
+
+		public void Reload(bool? loadSystemLayouts = null) {
+			if (loadSystemLayouts.HasValue)
+				_loadSystemLayouts = loadSystemLayouts.Value;
+
+			_loadWarnings.Clear();
+			_lastSystemHkls = [];
+
+			if (_staticDefinitions != null) {
+				Compile(_staticDefinitions);
+				if (_loadSystemLayouts)
+					OverlayInstalledWindowsLayouts();
+			} else {
+				LoadAndCompileLayouts(_loadSystemLayouts, _customPath, _appDataPath!, _localPath!);
+			}
+		}
+
+		public bool ReloadIfSystemLayoutsChanged() {
+			if (!_loadSystemLayouts)
+				return false;
+
+			IntPtr[] current = _systemLayoutProvider.GetInstalledHkls();
+			if (current.AsSpan().SequenceEqual(_lastSystemHkls))
+				return false;
+
+			_loadWarnings.Clear();
+			if (_staticDefinitions != null) {
+				Compile(_staticDefinitions);
+				OverlayInstalledWindowsLayouts(current);
+			} else {
+				LoadAndCompileLayouts(true, _customPath, _appDataPath!, _localPath!, current);
+			}
+
+			return true;
 		}
 
 		public string GetDisplayCode(string layoutName) {
@@ -146,7 +199,13 @@ namespace Switcher.Services {
 			return valid;
 		}
 
-		private void LoadAndCompileLayouts(bool loadSystemLayouts, string? customPath, string appDataPath, string localPath) {
+		private void LoadAndCompileLayouts(
+			bool loadSystemLayouts,
+			string? customPath,
+			string appDataPath,
+			string localPath,
+			IntPtr[]? preloadedHkls = null
+		) {
 			List<LayoutDefinition> definitions;
 
 			try {
@@ -184,7 +243,7 @@ namespace Switcher.Services {
 			Compile(definitions);
 
 			if (loadSystemLayouts)
-				OverlayInstalledWindowsLayouts();
+				OverlayInstalledWindowsLayouts(preloadedHkls);
 		}
 
 		private void Compile(List<LayoutDefinition> definitions) {
@@ -294,9 +353,10 @@ namespace Switcher.Services {
 
 		// Extracts exact physical-key mappings from installed Windows keyboard layouts (HKLs)
 		// so non-standard variants (Dvorak, Colemak, Russian Typewriter, Ukrainian Legacy, etc.) work automatically.
-		private void OverlayInstalledWindowsLayouts() {
+		private void OverlayInstalledWindowsLayouts(IntPtr[]? preloadedHkls = null) {
 			try {
-				IntPtr[] hkls = _systemLayoutProvider.GetInstalledHkls();
+				IntPtr[] hkls = preloadedHkls ?? _systemLayoutProvider.GetInstalledHkls();
+				_lastSystemHkls = [.. hkls];
 				if (hkls.Length == 0)
 					return;
 
@@ -309,7 +369,7 @@ namespace Switcher.Services {
 						continue;
 					ushort langId = (ushort)(hkl.ToInt64() & 0xFFFF);
 
-					var (baseToLayout, layoutToBase) = _systemLayoutProvider.ExtractHklCharacterMap(hkl);
+					var (baseToLayout, layoutToBase, extraChars) = _systemLayoutProvider.ExtractHklCharacterMap(hkl);
 					if (baseToLayout.Count < 20)
 						continue;
 
@@ -317,12 +377,13 @@ namespace Switcher.Services {
 					if (existing != null) {
 						existing.BaseToLayout = baseToLayout;
 						existing.LayoutToBase = layoutToBase;
+						existing.ExtraChars = extraChars;
 						if (!existing.LangIds.Contains(langId))
 							existing.LangIds.Add(langId);
 						if (!existing.Hkls.Contains(hkl))
 							existing.Hkls.Add(hkl);
 						boundLayouts.Add(existing.Name);
-						LogService.Info($"Bound system HKL 0x{hkl.ToInt64():X8} to layout '{existing.Name}' ({baseToLayout.Count} chars)");
+						LogService.Info($"Bound system HKL 0x{hkl.ToInt64():X8} to layout '{existing.Name}' ({baseToLayout.Count} chars, {extraChars.Count} AltGr)");
 					} else {
 						var (name, code) = BuildSystemLayoutIdentity(hkl, langId);
 						var dynamicLayout = new CompiledLayout {
@@ -331,7 +392,8 @@ namespace Switcher.Services {
 							LangIds = [langId],
 							Hkls = [hkl],
 							BaseToLayout = baseToLayout,
-							LayoutToBase = layoutToBase
+							LayoutToBase = layoutToBase,
+							ExtraChars = extraChars
 						};
 						_compiledLayouts[name] = dynamicLayout;
 						boundLayouts.Add(name);
@@ -450,11 +512,20 @@ namespace Switcher.Services {
 			return null;
 		}
 
-		private static (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase) ExtractHklCharacterMap(IntPtr hkl) {
+		private static (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase, HashSet<char> ExtraChars) ExtractHklCharacterMap(IntPtr hkl) {
 			var baseToLayout = new Dictionary<char, char>(StandardKeyMap.Length * 2);
 			var unshiftedState = new byte[256];
 			var shiftedState = new byte[256];
 			shiftedState[VK_SHIFT] = 0x80;
+			// AltGr on Windows is represented as Ctrl+Alt in the keyboard state array.
+			var altGrState = new byte[256];
+			altGrState[VK_CONTROL] = 0x80;
+			altGrState[VK_MENU] = 0x80;
+			var altGrShiftedState = new byte[256];
+			altGrShiftedState[VK_CONTROL] = 0x80;
+			altGrShiftedState[VK_MENU] = 0x80;
+			altGrShiftedState[VK_SHIFT] = 0x80;
+			var altGrCandidates = new List<char>();
 			var buffer = new StringBuilder(8);
 
 			foreach (var (scanCode, baseUnshifted, baseShifted) in StandardKeyMap) {
@@ -472,13 +543,25 @@ namespace Switcher.Services {
 
 				if (TryQueryChar(vk, scanCode, shiftedState, buffer, hkl, out char shiftedChar))
 					baseToLayout[baseShifted] = shiftedChar;
+
+				if (TryQueryChar(vk, scanCode, altGrState, buffer, hkl, out char altGrChar))
+					altGrCandidates.Add(altGrChar);
+
+				if (TryQueryChar(vk, scanCode, altGrShiftedState, buffer, hkl, out char altGrShiftedChar))
+					altGrCandidates.Add(altGrShiftedChar);
 			}
 
 			var layoutToBase = new Dictionary<char, char>(baseToLayout.Count);
 			foreach (var kvp in baseToLayout)
 				layoutToBase.TryAdd(kvp.Value, kvp.Key);
 
-			return (baseToLayout, layoutToBase);
+			var extraChars = new HashSet<char>();
+			foreach (char c in altGrCandidates) {
+				if (!layoutToBase.ContainsKey(c))
+					extraChars.Add(c);
+			}
+
+			return (baseToLayout, layoutToBase, extraChars);
 		}
 
 		private static bool TryQueryChar(uint vk, uint scanCode, byte[] keyState, StringBuilder buffer, IntPtr hkl, out char result) {
@@ -715,8 +798,7 @@ namespace Switcher.Services {
 			if (Math.Abs(targetScore - maxScore) <= 1e-9 && targetIsCurrentLayout)
 				return token;
 
-			string baseText = Translate(token, detectedSourceLayout.LayoutToBase);
-			return Translate(baseText, targetLayout.BaseToLayout);
+			return TranslateBetween(token, detectedSourceLayout, targetLayout);
 		}
 
 		private static bool HasUnrecognizedLetter(string token, int length, Dictionary<char, int> coverage) {
@@ -755,7 +837,7 @@ namespace Switcher.Services {
 
 				int count = 0;
 				foreach (var l in candidates) {
-					if (l.LayoutToBase.ContainsKey(c))
+					if (l.ContainsChar(c))
 						count++;
 				}
 				coverage[c] = count;
@@ -767,19 +849,26 @@ namespace Switcher.Services {
 			double score = 0;
 			for (int i = 0; i < length; i++) {
 				char c = text[i];
-				if (coverage.TryGetValue(c, out int cov) && cov > 0 && layout.LayoutToBase.ContainsKey(c))
+				if (coverage.TryGetValue(c, out int cov) && cov > 0 && layout.ContainsChar(c))
 					score += 1.0 / cov;
 			}
 			return score;
 		}
 
-		private static string Translate(string input, Dictionary<char, char> map) {
+		private static string TranslateBetween(string input, CompiledLayout source, CompiledLayout target) {
 			var sb = new StringBuilder(input.Length);
 			foreach (char c in input) {
-				if (map.TryGetValue(c, out char converted))
-					sb.Append(converted);
-				else
+				if (!source.LayoutToBase.TryGetValue(c, out char baseChar)) {
 					sb.Append(c);
+					continue;
+				}
+
+				if (target.BaseToLayout.TryGetValue(baseChar, out char converted))
+					sb.Append(converted);
+				else if (baseChar is >= '\uE000' and <= '\uF8FF')
+					sb.Append(c);
+				else
+					sb.Append(baseChar);
 			}
 			return sb.ToString();
 		}
@@ -859,7 +948,7 @@ namespace Switcher.Services {
 				return fetched == count ? hkls : hkls[..fetched];
 			}
 
-			public (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase) ExtractHklCharacterMap(IntPtr hkl) =>
+			public (Dictionary<char, char> BaseToLayout, Dictionary<char, char> LayoutToBase, HashSet<char> ExtraChars) ExtractHklCharacterMap(IntPtr hkl) =>
 				LayoutConverterService.ExtractHklCharacterMap(hkl);
 
 			public string? ResolveLayoutVariantName(IntPtr hkl, ushort langId) =>
@@ -867,6 +956,8 @@ namespace Switcher.Services {
 		}
 
 		private const byte VK_SHIFT = 0x10;
+		private const byte VK_CONTROL = 0x11;
+		private const byte VK_MENU = 0x12;
 		private const uint MAPVK_VSC_TO_VK_EX = 3;
 
 		[DllImport("user32.dll")]
