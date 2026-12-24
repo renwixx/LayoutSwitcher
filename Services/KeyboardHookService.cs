@@ -23,6 +23,7 @@ namespace Switcher.Services {
 		public event Action<int>? SingleKeyCaptured;
 		public event Action? SingleKeyCleared;
 		public event Action? NavigationHotkeyPressed;
+		public event Action? BufferModeTogglePressed;
 		public event Action? HotkeyHeldDown;
 		public event Action? HotkeyReleased;
 		public event Action? HotkeyCanceled;
@@ -189,6 +190,31 @@ namespace Switcher.Services {
 					: _config.HotkeyKeys.Select(NormalizeKey).Distinct();
 				return FormatHotkey(displayKeys);
 			}
+		}
+
+		public int? GetBufferToggleVirtualKey() {
+			lock (_stateLock)
+				return GetBufferToggleVirtualKeyLocked();
+		}
+
+		private int? GetBufferToggleVirtualKeyLocked() {
+			const int vkTab = 0x09;
+			const int vkSpace = 0x20;
+
+			if (!IsKeyUsedByBindingsLocked(vkTab))
+				return vkTab;
+
+			if (!IsKeyUsedByBindingsLocked(vkSpace))
+				return vkSpace;
+
+			return null;
+		}
+
+		private bool IsKeyUsedByBindingsLocked(int vk) {
+			if (_config.NavigationKey.HasValue && NormalizeKey(_config.NavigationKey.Value) == vk)
+				return true;
+
+			return _activeHotkey.Any(k => NormalizeKey(k) == vk);
 		}
 
 		public bool OverlapsMainHotkey(int vk) {
@@ -380,6 +406,7 @@ namespace Switcher.Services {
 			int? fireSingleCaptured = null;
 			List<int>? fireHotkeyCaptured = null;
 			bool fireNav = false;
+			bool fireBufferToggle = false;
 			bool fireHeld = false;
 			bool fireReleased = false;
 			bool fireHotkeyCanceled = false;
@@ -444,9 +471,14 @@ namespace Switcher.Services {
 						}
 					} else if (!_isPaused) {
 						if (_isHotkeyHeld) {
+							int? bufferToggleVk = GetBufferToggleVirtualKeyLocked();
 							if (_config.NavigationKey.HasValue && KeysMatch(_config.NavigationKey.Value, vkCode, _distinguishLeftRight)) {
 								_eatenKeys.Add(vkCode);
 								fireNav = true;
+								eatKey = true;
+							} else if (bufferToggleVk.HasValue && NormalizeKey(vkCode) == bufferToggleVk.Value) {
+								_eatenKeys.Add(vkCode);
+								fireBufferToggle = true;
 								eatKey = true;
 							} else if (_activeHotkey.Any(k => KeysMatch(k, vkCode, _distinguishLeftRight))) {
 								if (!IsModifierKey(vkCode)) {
@@ -506,6 +538,8 @@ namespace Switcher.Services {
 
 			if (fireNav)
 				NavigationHotkeyPressed?.Invoke();
+			if (fireBufferToggle)
+				BufferModeTogglePressed?.Invoke();
 			if (fireHeld)
 				HotkeyHeldDown?.Invoke();
 			if (fireReleased)

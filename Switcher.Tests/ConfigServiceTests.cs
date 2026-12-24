@@ -221,6 +221,54 @@ namespace Switcher.Tests {
 		}
 
 		[Theory]
+		[InlineData("#06b6d4", "#06B6D4")]
+		[InlineData("  06b6d4 ", "#06B6D4")]
+		[InlineData("#FFF", null)]
+		[InlineData("#ZZZZZZ", null)]
+		[InlineData("", null)]
+		[InlineData(null, null)]
+		public void NormalizeHexColor_VariousInputs_ReturnsNormalizedHexOrNull(string? raw, string? expected) {
+			// When
+			string? actual = ConfigService.NormalizeHexColor(raw);
+
+			// Then
+			Assert.Equal(expected, actual);
+		}
+
+		[Theory]
+		[InlineData(50, 70)]
+		[InlineData(70, 70)]
+		[InlineData(120, 120)]
+		[InlineData(150, 150)]
+		[InlineData(200, 150)]
+		public void Load_WheelSizePercentBoundary_ClampsWithinAllowedRange(int rawSize, int expectedSize) {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string configPath = temp.WriteFile("config.yaml", $"wheelSizePercent: {rawSize}");
+
+			// When
+			AppConfig actual = ConfigService.Load(configPath);
+
+			// Then
+			Assert.Equal(expectedSize, actual.WheelSizePercent);
+		}
+
+		[Fact]
+		public void DetectPortableMode_MarkerFileOrPortableConfig_ReturnsExpectedMode() {
+			// Given
+			using var normalDir = new TempDirectoryScope();
+			using var markerDir = new TempDirectoryScope();
+			markerDir.WriteFile("portable", "");
+			using var configDir = new TempDirectoryScope();
+			configDir.WriteFile("config.yaml", "portableMode: true\n");
+
+			// When / Then
+			Assert.False(ConfigService.DetectPortableMode(normalDir.RootPath));
+			Assert.True(ConfigService.DetectPortableMode(markerDir.RootPath));
+			Assert.True(ConfigService.DetectPortableMode(configDir.RootPath));
+		}
+
+		[Theory]
 		[InlineData("DARK", "RU", "dark", "ru")]
 		[InlineData(" light ", " en ", "light", "en")]
 		[InlineData("invalid", "fr", "system", "system")]

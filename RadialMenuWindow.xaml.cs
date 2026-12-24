@@ -23,6 +23,13 @@ namespace Switcher {
 		private const double Pad = 18;
 		private const double CanvasSize = 2 * (OuterRadius + Rim + Pad);
 		private const double HalfSize = CanvasSize / 2;
+		private const double BottomBarHeight = 44;
+		private const double TotalHeight = CanvasSize + BottomBarHeight;
+
+		private const double PillWidth = 136;
+		private const double PillHeight = 30;
+		private const double PillTop = CanvasSize + 6;
+		private const double PillLeft = (CanvasSize - PillWidth) / 2;
 
 		private readonly List<Path> _slices = [];
 		private readonly List<TextBlock> _labels = [];
@@ -30,12 +37,20 @@ namespace Switcher {
 		private readonly DispatcherTimer _cursorTimer;
 		private readonly ScaleTransform _canvasScale = new(1, 1);
 
+		private TextBlock? _hubModeText;
 		private TextBlock? _hubCodeText;
 		private TextBlock? _hubNameText;
 		private StackPanel? _hubPanel;
+		private Border? _bufferPill;
+		private TextBlock? _bufferPillIcon;
+		private TextBlock? _bufferPillText;
+		private TextBlock? _bufferPillHint;
 
 		private List<RadialMenuItem> _items = [];
 		private string? _currentDisplayCode;
+		private string? _bufferHintKey;
+		private int _wheelSizePercent = 100;
+		private bool _animationsEnabled = true;
 		private int _drawnThemeRevision = -1;
 		private UiLanguage _drawnLanguage;
 		private POINT _lastTarget;
@@ -44,25 +59,27 @@ namespace Switcher {
 		private POINT _initialCursor;
 		private bool _openedAtAnchor;
 		private bool _cursorActivated;
+		private bool _hoverClipboardMode;
+		private bool _keyboardClipboardMode;
 		private int _lastHighlightIndex = -1;
 		private bool _hasLeftCenter;
 		private bool _isMenuOpen;
 		private bool _allowClose;
 
 		public bool IsMenuOpen => _isMenuOpen;
+		public bool IsClipboardMode => _hoverClipboardMode || _keyboardClipboardMode;
 		public string? SelectedLayoutName { get; private set; }
-		public event Action<string>? LayoutSelected;
+		public event Action<string, bool>? LayoutSelected;
 		public event Action? Canceled;
 
 		public RadialMenuWindow() {
 			InitializeComponent();
-			Width = CanvasSize;
-			Height = CanvasSize;
+			ApplyWindowSize(100);
 			Left = -32000;
 			Top = -32000;
 			FontFamily = Theme.UiFont;
 
-			MainCanvas.RenderTransformOrigin = new Point(0.5, 0.5);
+			MainCanvas.RenderTransformOrigin = new Point(0.5, HalfSize / TotalHeight);
 			MainCanvas.RenderTransform = _canvasScale;
 
 			DpiChanged += (_, _) => {
@@ -74,19 +91,35 @@ namespace Switcher {
 			_cursorTimer.Tick += (_, _) => PollCursor();
 		}
 
+		private void ApplyWindowSize(int sizePercent) {
+			_wheelSizePercent = Math.Clamp(sizePercent, 70, 150);
+			double factor = _wheelSizePercent / 100.0;
+			Width = Math.Round(CanvasSize * factor);
+			Height = Math.Round(TotalHeight * factor);
+		}
+
 		public void ShowMenu(
 			List<RadialMenuItem> items,
 			(int X, int Y)? anchorScreenPos = null,
-			string? currentDisplayCode = null
+			string? currentDisplayCode = null,
+			int sizePercent = 100,
+			bool animationsEnabled = true,
+			string? bufferHintKey = null
 		) {
 			if (items.Count == 0)
 				return;
 
 			_currentDisplayCode = currentDisplayCode;
+			_animationsEnabled = animationsEnabled;
+			bool hintChanged = !string.Equals(_bufferHintKey, bufferHintKey, StringComparison.Ordinal);
+			_bufferHintKey = bufferHintKey;
+
+			ApplyWindowSize(sizePercent);
 
 			bool needsRedraw = !ItemsEqual(_items, items) ||
 				_drawnThemeRevision != Theme.Revision ||
-				_drawnLanguage != Loc.Current;
+				_drawnLanguage != Loc.Current ||
+				hintChanged;
 			if (needsRedraw) {
 				_items = [.. items];
 				DrawMenu();
@@ -95,11 +128,15 @@ namespace Switcher {
 			}
 
 			_isMenuOpen = true;
+			_hoverClipboardMode = false;
+			_keyboardClipboardMode = false;
 			_hasLeftCenter = false;
 			_lastHighlightIndex = -1;
 			SelectedLayoutName = null;
 			_openedAtAnchor = anchorScreenPos.HasValue;
 			_cursorActivated = !anchorScreenPos.HasValue;
+
+			UpdateBufferPillVisual();
 
 			GetCursorPos(out _initialCursor);
 			_lastCursor = _initialCursor;
@@ -113,8 +150,8 @@ namespace Switcher {
 			_canvasScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
 			_canvasScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
 			Opacity = 0;
-			_canvasScale.ScaleX = 0.92;
-			_canvasScale.ScaleY = 0.92;
+			_canvasScale.ScaleX = _animationsEnabled ? 0.92 : 1.0;
+			_canvasScale.ScaleY = _animationsEnabled ? 0.92 : 1.0;
 
 			Show();
 			// First SetWindowPos moves the window to the target monitor (triggering WM_DPICHANGED if DPI differs);
@@ -123,13 +160,21 @@ namespace Switcher {
 			PositionAt(target);
 
 			HighlightSlice(0, animate: false);
-			AnimateOpen();
+			if (_animationsEnabled) {
+				AnimateOpen();
+			} else {
+				Opacity = 1;
+				_canvasScale.ScaleX = 1;
+				_canvasScale.ScaleY = 1;
+			}
 			_cursorTimer.Start();
 		}
 
 		public void HideMenu() {
 			_cursorTimer.Stop();
 			_isMenuOpen = false;
+			_hoverClipboardMode = false;
+			_keyboardClipboardMode = false;
 			_hasLeftCenter = false;
 			_lastHighlightIndex = -1;
 			SelectedLayoutName = null;
@@ -137,6 +182,15 @@ namespace Switcher {
 			BeginAnimation(OpacityProperty, null);
 			if (IsVisible)
 				Hide();
+		}
+
+		public void ToggleClipboardMode() {
+			if (!_isMenuOpen)
+				return;
+
+			_keyboardClipboardMode = !_keyboardClipboardMode;
+			UpdateBufferPillVisual();
+			UpdateHub();
 		}
 
 		public void ForceClose() {
@@ -170,16 +224,30 @@ namespace Switcher {
 
 			if (e.ChangedButton == MouseButton.Left) {
 				Point pos = e.GetPosition(MainCanvas);
-				string? selected = ResolveClickSelection(_items, pos.X - HalfSize, pos.Y - HalfSize, InnerRadius);
-				if (!string.IsNullOrEmpty(selected)) {
+				if (IsPointInBufferPill(pos.X, pos.Y)) {
+					if (!string.IsNullOrEmpty(SelectedLayoutName)) {
+						string selected = SelectedLayoutName;
+						HideMenu();
+						LayoutSelected?.Invoke(selected, true);
+					}
+					return;
+				}
+
+				string? selectedSlice = ResolveClickSelection(_items, pos.X - HalfSize, pos.Y - HalfSize, InnerRadius);
+				if (!string.IsNullOrEmpty(selectedSlice)) {
+					bool clipboardMode = IsClipboardMode;
 					HideMenu();
-					LayoutSelected?.Invoke(selected);
+					LayoutSelected?.Invoke(selectedSlice, clipboardMode);
 				}
 			} else if (e.ChangedButton == MouseButton.Right) {
 				HideMenu();
 				Canceled?.Invoke();
 			}
 		}
+
+		internal static bool IsPointInBufferPill(double canvasX, double canvasY) =>
+			canvasX >= PillLeft && canvasX <= PillLeft + PillWidth &&
+			canvasY >= PillTop && canvasY <= PillTop + PillHeight;
 
 		internal static string? ResolveClickSelection(
 			IReadOnlyList<RadialMenuItem> items,
@@ -243,25 +311,30 @@ namespace Switcher {
 				winHeightPx = (int)Math.Round(Height * scaleY);
 			}
 
+			// Align the circular disc center (not the bottom buffer pill) to screenTarget.
+			int discCenterOffsetY = (int)Math.Round(winHeightPx * (HalfSize / TotalHeight));
+			int targetForBoxY = screenTarget.Y - discCenterOffsetY + winHeightPx / 2;
+
 			int leftPx = screenTarget.X - winWidthPx / 2;
-			int topPx = screenTarget.Y - winHeightPx / 2;
-			int centerX = screenTarget.X;
-			int centerY = screenTarget.Y;
+			int topPx = screenTarget.Y - discCenterOffsetY;
 
 			IntPtr hMonitor = MonitorFromPoint(screenTarget, MONITOR_DEFAULTTONEAREST);
 			if (hMonitor != IntPtr.Zero) {
 				var monitorInfo = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
 				if (GetMonitorInfo(hMonitor, ref monitorInfo)) {
 					RECT work = monitorInfo.rcWork;
-					(leftPx, topPx, centerX, centerY) = ComputeClampedWindowPosition(
-						screenTarget.X, screenTarget.Y, winWidthPx, winHeightPx,
+					(leftPx, topPx, _, _) = ComputeClampedWindowPosition(
+						screenTarget.X, targetForBoxY, winWidthPx, winHeightPx,
 						work.left, work.top, work.right, work.bottom
 					);
 				}
 			}
 
 			SetWindowPos(hwnd, HWND_TOPMOST, leftPx, topPx, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-			_screenCenter = new POINT { X = centerX, Y = centerY };
+			_screenCenter = new POINT {
+				X = leftPx + winWidthPx / 2,
+				Y = topPx + discCenterOffsetY
+			};
 		}
 
 		internal static (int LeftPx, int TopPx, int CenterX, int CenterY) ComputeClampedWindowPosition(
@@ -306,8 +379,8 @@ namespace Switcher {
 				double a0 = i * step - step / 2.0;
 				var path = new Path {
 					Data = count == 1 ? CreateRing() : CreateSector(a0, a0 + step),
-					Fill = Theme.Slice,
-					Stroke = Theme.SliceEdge,
+					Fill = Theme.WheelSlice,
+					Stroke = Theme.WheelSliceEdge,
 					StrokeThickness = 1,
 					Tag = _items[i].Name
 				};
@@ -317,7 +390,7 @@ namespace Switcher {
 					FontFamily = Theme.DisplayFont,
 					FontWeight = FontWeights.SemiBold,
 					FontSize = fontSize,
-					Foreground = Theme.Text,
+					Foreground = Theme.WheelText,
 					IsHitTestVisible = false
 				};
 				label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
@@ -342,7 +415,8 @@ namespace Switcher {
 				MainCanvas.Children.Add(group);
 			}
 
-			(_hubCodeText, _hubNameText, _hubPanel) = AddHub(MainCanvas);
+			(_hubModeText, _hubCodeText, _hubNameText, _hubPanel) = AddHub(MainCanvas);
+			(_bufferPill, _bufferPillIcon, _bufferPillText, _bufferPillHint) = AddBufferPill(MainCanvas, _bufferHintKey);
 		}
 
 		private void ResetSliceVisuals() {
@@ -365,8 +439,8 @@ namespace Switcher {
 			var backdrop = new Ellipse {
 				Width = discSize,
 				Height = discSize,
-				Fill = Theme.Backdrop,
-				Stroke = Theme.BackdropEdge,
+				Fill = Theme.WheelBackdrop,
+				Stroke = Theme.WheelBackdropEdge,
 				StrokeThickness = 1,
 				IsHitTestVisible = false
 			};
@@ -375,13 +449,13 @@ namespace Switcher {
 			canvas.Children.Add(backdrop);
 		}
 
-		private static (TextBlock CodeText, TextBlock NameText, StackPanel Panel) AddHub(Canvas canvas) {
+		private static (TextBlock ModeText, TextBlock CodeText, TextBlock NameText, StackPanel Panel) AddHub(Canvas canvas) {
 			double hubSize = 2 * (InnerRadius - 4);
 			var hub = new Ellipse {
 				Width = hubSize,
 				Height = hubSize,
-				Fill = Theme.Hub,
-				Stroke = Theme.HubEdge,
+				Fill = Theme.WheelHub,
+				Stroke = Theme.WheelHubEdge,
 				StrokeThickness = 1,
 				IsHitTestVisible = false
 			};
@@ -389,11 +463,21 @@ namespace Switcher {
 			Canvas.SetTop(hub, HalfSize - hubSize / 2);
 			canvas.Children.Add(hub);
 
+			var modeText = new TextBlock {
+				FontFamily = Theme.UiFont,
+				FontSize = 10,
+				FontWeight = FontWeights.SemiBold,
+				Foreground = Theme.WheelAccent,
+				TextAlignment = TextAlignment.Center,
+				HorizontalAlignment = HorizontalAlignment.Center,
+				Visibility = Visibility.Collapsed,
+				Margin = new Thickness(0, 0, 0, 1)
+			};
 			var codeText = new TextBlock {
 				FontFamily = Theme.DisplayFont,
 				FontSize = 15,
 				FontWeight = FontWeights.SemiBold,
-				Foreground = Theme.Text,
+				Foreground = Theme.WheelHubText,
 				TextAlignment = TextAlignment.Center,
 				HorizontalAlignment = HorizontalAlignment.Center,
 				TextTrimming = TextTrimming.CharacterEllipsis,
@@ -402,7 +486,7 @@ namespace Switcher {
 			var nameText = new TextBlock {
 				FontFamily = Theme.UiFont,
 				FontSize = 11,
-				Foreground = Theme.Secondary,
+				Foreground = Theme.WheelHubSubText,
 				TextAlignment = TextAlignment.Center,
 				HorizontalAlignment = HorizontalAlignment.Center,
 				TextTrimming = TextTrimming.CharacterEllipsis,
@@ -414,21 +498,103 @@ namespace Switcher {
 				Width = hubSize - 12,
 				IsHitTestVisible = false
 			};
+			panel.Children.Add(modeText);
 			panel.Children.Add(codeText);
 			panel.Children.Add(nameText);
 			canvas.Children.Add(panel);
 
-			return (codeText, nameText, panel);
+			return (modeText, codeText, nameText, panel);
+		}
+
+		private static (Border Pill, TextBlock Icon, TextBlock Label, TextBlock Hint) AddBufferPill(Canvas canvas, string? hintKey) {
+			var icon = new TextBlock {
+				Text = "\uE77F",
+				FontFamily = Theme.Icons,
+				FontSize = 12,
+				Foreground = Theme.WheelHubSubText,
+				VerticalAlignment = VerticalAlignment.Center,
+				Margin = new Thickness(0, 1, 6, 0)
+			};
+			var label = new TextBlock {
+				Text = Loc.T("Clipboard", "Буфер"),
+				FontFamily = Theme.UiFont,
+				FontSize = 12,
+				FontWeight = FontWeights.Medium,
+				Foreground = Theme.WheelHubText,
+				VerticalAlignment = VerticalAlignment.Center
+			};
+			var hint = new TextBlock {
+				Text = string.IsNullOrEmpty(hintKey) ? "" : hintKey,
+				FontFamily = Theme.MonoFont,
+				FontSize = 10,
+				Foreground = Theme.WheelHubSubText,
+				VerticalAlignment = VerticalAlignment.Center,
+				Margin = new Thickness(6, 1, 0, 0),
+				Visibility = string.IsNullOrEmpty(hintKey) ? Visibility.Collapsed : Visibility.Visible
+			};
+
+			var row = new StackPanel {
+				Orientation = Orientation.Horizontal,
+				HorizontalAlignment = HorizontalAlignment.Center,
+				VerticalAlignment = VerticalAlignment.Center
+			};
+			row.Children.Add(icon);
+			row.Children.Add(label);
+			row.Children.Add(hint);
+
+			var pill = new Border {
+				Width = PillWidth,
+				Height = PillHeight,
+				CornerRadius = new CornerRadius(15),
+				Background = Theme.WheelBackdrop,
+				BorderBrush = Theme.WheelHubEdge,
+				BorderThickness = new Thickness(1),
+				Cursor = Cursors.Hand,
+				Child = row
+			};
+			Canvas.SetLeft(pill, PillLeft);
+			Canvas.SetTop(pill, PillTop);
+			canvas.Children.Add(pill);
+
+			return (pill, icon, label, hint);
+		}
+
+		private void UpdateBufferPillVisual() {
+			if (_bufferPill == null || _bufferPillIcon == null || _bufferPillText == null || _bufferPillHint == null)
+				return;
+
+			if (IsClipboardMode) {
+				_bufferPill.Background = Theme.WheelAccentGradient;
+				_bufferPill.BorderBrush = Brushes.Transparent;
+				_bufferPillIcon.Foreground = Theme.WheelTextOnAccent;
+				_bufferPillText.Foreground = Theme.WheelTextOnAccent;
+				_bufferPillHint.Foreground = Theme.WheelTextOnAccent;
+			} else {
+				_bufferPill.Background = Theme.WheelBackdrop;
+				_bufferPill.BorderBrush = Theme.WheelHubEdge;
+				_bufferPillIcon.Foreground = Theme.WheelHubSubText;
+				_bufferPillText.Foreground = Theme.WheelHubText;
+				_bufferPillHint.Foreground = Theme.WheelHubSubText;
+			}
+		}
+
+		private void UpdateHub() {
+			RadialMenuItem? active = _lastHighlightIndex >= 0 && _lastHighlightIndex < _items.Count
+				? _items[_lastHighlightIndex]
+				: null;
+			UpdateHubContent(_hubModeText, _hubCodeText, _hubNameText, _hubPanel, active, _currentDisplayCode, IsClipboardMode);
 		}
 
 		private static void UpdateHubContent(
+			TextBlock? modeText,
 			TextBlock? codeText,
 			TextBlock? nameText,
 			StackPanel? panel,
 			RadialMenuItem? item,
-			string? currentDisplayCode
+			string? currentDisplayCode,
+			bool clipboardMode
 		) {
-			if (codeText == null || nameText == null || panel == null)
+			if (modeText == null || codeText == null || nameText == null || panel == null)
 				return;
 
 			if (item.HasValue) {
@@ -436,18 +602,22 @@ namespace Switcher {
 				bool showArrow = !string.IsNullOrWhiteSpace(currentDisplayCode) &&
 					!string.Equals(currentDisplayCode, active.DisplayCode, StringComparison.OrdinalIgnoreCase);
 
+				modeText.Text = Loc.T("CLIPBOARD", "БУФЕР");
+				modeText.Visibility = clipboardMode ? Visibility.Visible : Visibility.Collapsed;
+
 				codeText.Text = showArrow ? $"{currentDisplayCode} → {active.DisplayCode}" : active.DisplayCode;
 				codeText.FontSize = showArrow ? 14 : 16;
-				codeText.Foreground = Theme.Text;
+				codeText.Foreground = Theme.WheelHubText;
 
 				nameText.Text = string.IsNullOrWhiteSpace(active.DisplayName)
 					? Loc.FormatLayoutName(active.Name)
 					: active.DisplayName;
 				nameText.Visibility = Visibility.Visible;
 			} else {
+				modeText.Visibility = Visibility.Collapsed;
 				codeText.Text = Loc.T("Cancel", "Отмена");
 				codeText.FontSize = 13;
-				codeText.Foreground = Theme.Muted;
+				codeText.Foreground = Theme.WheelHubSubText;
 				nameText.Text = "";
 				nameText.Visibility = Visibility.Collapsed;
 			}
@@ -461,11 +631,12 @@ namespace Switcher {
 			IReadOnlyList<RadialMenuItem> items,
 			int highlightIndex,
 			string? currentDisplayCode = null,
+			int sizePercent = 100,
 			Action<int>? onSliceSelected = null
 		) {
 			var canvas = new Canvas {
 				Width = CanvasSize,
-				Height = CanvasSize
+				Height = TotalHeight
 			};
 			AddBackdrop(canvas);
 
@@ -477,8 +648,8 @@ namespace Switcher {
 			if (count == 0) {
 				canvas.Children.Add(new Path {
 					Data = CreateRing(),
-					Fill = Theme.Slice,
-					Stroke = Theme.SliceEdge,
+					Fill = Theme.WheelSlice,
+					Stroke = Theme.WheelSliceEdge,
 					StrokeThickness = 1,
 					Opacity = 0.5
 				});
@@ -491,8 +662,8 @@ namespace Switcher {
 					double a0 = i * step - step / 2.0;
 					var path = new Path {
 						Data = count == 1 ? CreateRing() : CreateSector(a0, a0 + step),
-						Fill = Theme.Slice,
-						Stroke = Theme.SliceEdge,
+						Fill = Theme.WheelSlice,
+						Stroke = Theme.WheelSliceEdge,
 						StrokeThickness = 1,
 						Cursor = Cursors.Hand
 					};
@@ -501,7 +672,7 @@ namespace Switcher {
 						FontFamily = Theme.DisplayFont,
 						FontWeight = FontWeights.SemiBold,
 						FontSize = fontSize,
-						Foreground = Theme.Text,
+						Foreground = Theme.WheelText,
 						IsHitTestVisible = false
 					};
 					label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
@@ -527,16 +698,26 @@ namespace Switcher {
 				}
 			}
 
-			var (hubCode, hubName, hubPanel) = AddHub(canvas);
+			var (hubMode, hubCode, hubName, hubPanel) = AddHub(canvas);
+			var (pill, pillIcon, pillLabel, pillHint) = AddBufferPill(canvas, "Tab");
+			bool previewClipboard = false;
 			int activeIndex = count > 0 ? Math.Clamp(highlightIndex, 0, count - 1) : -1;
+
+			void PaintPreviewPill() {
+				pill.Background = previewClipboard ? Theme.WheelAccentGradient : Theme.WheelBackdrop;
+				pill.BorderBrush = previewClipboard ? Brushes.Transparent : Theme.WheelHubEdge;
+				pillIcon.Foreground = previewClipboard ? Theme.WheelTextOnAccent : Theme.WheelHubSubText;
+				pillLabel.Foreground = previewClipboard ? Theme.WheelTextOnAccent : Theme.WheelHubText;
+				pillHint.Foreground = previewClipboard ? Theme.WheelTextOnAccent : Theme.WheelHubSubText;
+			}
 
 			void ApplyHighlight(int idx) {
 				activeIndex = idx;
 				for (int i = 0; i < paths.Count; i++) {
 					bool on = i == activeIndex;
-					paths[i].Fill = on ? Theme.AccentGradient : Theme.Slice;
-					paths[i].Stroke = on ? Brushes.Transparent : Theme.SliceEdge;
-					labels[i].Foreground = on ? Theme.TextOnAccent : Theme.Text;
+					paths[i].Fill = on ? Theme.WheelAccentGradient : Theme.WheelSlice;
+					paths[i].Stroke = on ? Brushes.Transparent : Theme.WheelSliceEdge;
+					labels[i].Foreground = on ? Theme.WheelTextOnAccent : Theme.WheelText;
 
 					double dist = on && count > 1 ? PopOut : 0;
 					double rad = (count <= 1 ? 0 : i * 360.0 / count) * Math.PI / 180.0;
@@ -546,13 +727,22 @@ namespace Switcher {
 				}
 
 				UpdateHubContent(
+					hubMode,
 					hubCode,
 					hubName,
 					hubPanel,
 					activeIndex >= 0 && activeIndex < items.Count ? items[activeIndex] : null,
-					currentDisplayCode
+					currentDisplayCode,
+					previewClipboard
 				);
 			}
+
+			pill.MouseLeftButtonUp += (_, e) => {
+				e.Handled = true;
+				previewClipboard = !previewClipboard;
+				PaintPreviewPill();
+				ApplyHighlight(activeIndex);
+			};
 
 			for (int i = 0; i < paths.Count; i++) {
 				int captured = i;
@@ -564,11 +754,22 @@ namespace Switcher {
 				};
 			}
 
+			PaintPreviewPill();
 			ApplyHighlight(activeIndex);
 
-			return new Viewbox {
+			double visualScale = Math.Clamp(sizePercent, 70, 150) / 150.0;
+			var view = new Viewbox {
 				Child = canvas,
-				Stretch = Stretch.Uniform
+				Stretch = Stretch.Uniform,
+				Width = 280 * visualScale,
+				Height = 318 * visualScale,
+				HorizontalAlignment = HorizontalAlignment.Center,
+				VerticalAlignment = VerticalAlignment.Center
+			};
+
+			return new Grid {
+				Height = 318,
+				Children = { view }
 			};
 		}
 
@@ -696,16 +897,29 @@ namespace Switcher {
 			double dx = cursor.X - _screenCenter.X;
 			double dy = cursor.Y - _screenCenter.Y;
 
-			double scaleX;
+			double canvasToPx;
 			IntPtr hwnd = new WindowInteropHelper(this).Handle;
-			if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out RECT rect) && rect.right > rect.left && Width > 0) {
-				scaleX = (rect.right - rect.left) / Width;
+			if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out RECT rect) && rect.right > rect.left) {
+				canvasToPx = (rect.right - rect.left) / CanvasSize;
 			} else {
 				var dpi = VisualTreeHelper.GetDpi(this);
-				scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+				canvasToPx = (dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0) * (_wheelSizePercent / 100.0);
 			}
 
-			int index = ComputeSliceIndexFromRay(dx, dy, scaleX, InnerRadius, count, out bool insideDeadZone);
+			// Exact hit test on the bottom clipboard pill: active only while cursor stays over the pill
+			// (moving off clears hover mode immediately; keyboard Tab/Space toggles persistently).
+			double canvasX = HalfSize + dx / canvasToPx;
+			double canvasY = HalfSize + dy / canvasToPx;
+			bool inPill = IsPointInBufferPill(canvasX, canvasY);
+			if (inPill != _hoverClipboardMode) {
+				_hoverClipboardMode = inPill;
+				UpdateBufferPillVisual();
+				UpdateHub();
+			}
+			if (inPill)
+				return;
+
+			int index = ComputeSliceIndexFromRay(dx, dy, canvasToPx, InnerRadius, count, out bool insideDeadZone);
 			if (insideDeadZone) {
 				if (_hasLeftCenter)
 					ClearSelection();
@@ -757,7 +971,7 @@ namespace Switcher {
 			if (prev >= 0 && prev < _slices.Count)
 				PaintSlice(prev, on: false, animate: true);
 
-			UpdateHubContent(_hubCodeText, _hubNameText, _hubPanel, null, _currentDisplayCode);
+			UpdateHub();
 		}
 
 		public void NextItem() {
@@ -789,13 +1003,13 @@ namespace Switcher {
 				PaintSlice(prev, on: false, animate);
 
 			PaintSlice(index, on: true, animate);
-			UpdateHubContent(_hubCodeText, _hubNameText, _hubPanel, _items[index], _currentDisplayCode);
+			UpdateHub();
 		}
 
 		private void PaintSlice(int index, bool on, bool animate) {
-			_slices[index].Fill = on ? Theme.AccentGradient : Theme.Slice;
-			_slices[index].Stroke = on ? Brushes.Transparent : Theme.SliceEdge;
-			_labels[index].Foreground = on ? Theme.TextOnAccent : Theme.Text;
+			_slices[index].Fill = on ? Theme.WheelAccentGradient : Theme.WheelSlice;
+			_slices[index].Stroke = on ? Brushes.Transparent : Theme.WheelSliceEdge;
+			_labels[index].Foreground = on ? Theme.WheelTextOnAccent : Theme.WheelText;
 
 			int count = _items.Count;
 			double dist = on && count > 1 ? PopOut : 0;
@@ -804,7 +1018,7 @@ namespace Switcher {
 			double targetY = -dist * Math.Cos(rad);
 
 			var move = (TranslateTransform)_groups[index].RenderTransform;
-			if (animate && IsVisible) {
+			if (animate && _animationsEnabled && IsVisible) {
 				var duration = TimeSpan.FromMilliseconds(110);
 				var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
 				move.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(targetX, duration) { EasingFunction = ease });

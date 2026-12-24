@@ -15,10 +15,7 @@ namespace Switcher.Services {
 		internal static string ResolveLogDirectory(string? scopedOverride, string? defaultOverride) =>
 			scopedOverride
 			?? defaultOverride
-			?? Path.Combine(
-				Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-				"Switcher"
-			);
+			?? ConfigService.DataDirectory;
 
 		public static string LogFilePath => Path.Combine(LogDirectory, "log.txt");
 

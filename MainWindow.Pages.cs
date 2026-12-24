@@ -27,6 +27,9 @@ namespace Switcher {
 				T("Interface language, color theme, and startup behavior.", "Язык интерфейса, цветовая тема и параметры запуска.")
 			);
 
+			if (!string.IsNullOrEmpty(_inlineNoticeText))
+				root.Children.Add(NoticeBanner(_inlineNoticeText, _inlineNoticeTone));
+
 			root.Children.Add(SectionHeader(T("Appearance & language", "Оформление и язык"), topMargin: 12));
 			root.Children.Add(Card(
 				T("Interface language", "Язык интерфейса"),
@@ -85,22 +88,69 @@ namespace Switcher {
 
 			root.Children.Add(Card(
 				T("Start with Windows", "Запускать вместе с Windows"),
-				null,
-				Toggle(_config.StartWithWindows, v => {
-					if (!StartupService.SetEnabled(v)) {
-						ShowInlineNotice(T("Failed to update Windows startup setting.", "Не удалось обновить автозапуск Windows."), BadgeTone.Error);
-						return;
+				T("Standard user-level autostart via registry.", "Обычный автозапуск от текущего пользователя."),
+				Toggle(_config.StartWithWindows && !_config.StartElevated, v => {
+					if (v) {
+						if (!StartupService.SetEnabled(true)) {
+							ShowInlineNotice(T("Failed to update Windows startup setting.", "Не удалось обновить автозапуск Windows."), BadgeTone.Error);
+							return;
+						}
+						if (_config.StartElevated && IsProcessElevated())
+							StartupService.SetElevatedEnabled(false);
+						_config.StartElevated = false;
+						_config.StartWithWindows = true;
+					} else {
+						StartupService.SetEnabled(false);
+						_config.StartWithWindows = _config.StartElevated;
 					}
-					_config.StartWithWindows = v;
 					SaveConfigWithNotice();
+					ScheduleDeferredRebuild(260);
 				}),
 				glyph: "\uE7E8"
+			));
+
+			bool isAdmin = IsProcessElevated();
+			var elevatedRight = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+			if (!isAdmin) {
+				var restartBtn = UiControls.Button(T("Restart as Admin", "Запустить от админа"), () => {
+					if (Application.Current is App app && !app.RestartAsAdministrator())
+						ShowInlineNotice(T("Administrator elevation was canceled.", "Запуск от имени администратора отменён."), BadgeTone.Warning);
+				}, compact: true, glyph: "\uE7EF");
+				restartBtn.Margin = new Thickness(0, 0, 10, 0);
+				elevatedRight.Children.Add(restartBtn);
+			}
+			elevatedRight.Children.Add(Toggle(_config.StartElevated, v => {
+				if (!isAdmin) {
+					ShowInlineNotice(
+						T("Restart Switcher as Administrator first to manage the elevated startup task.", "Сначала перезапустите Switcher от имени администратора для настройки задачи в планировщике."),
+						BadgeTone.Warning
+					);
+					return;
+				}
+				if (!StartupService.SetElevatedEnabled(v)) {
+					ShowInlineNotice(T("Failed to update Windows Task Scheduler task.", "Не удалось обновить задачу планировщика Windows."), BadgeTone.Error);
+					return;
+				}
+				_config.StartElevated = v;
+				_config.StartWithWindows = v || StartupService.IsEnabled();
+				SaveConfigWithNotice();
+				ShowInlineNotice(
+					v ? T("Elevated autostart task created.", "Задача автозапуска с правами администратора создана.") : T("Elevated autostart task removed.", "Задача автозапуска удалена."),
+					BadgeTone.Success
+				);
+			}, enabled: isAdmin));
+
+			root.Children.Add(Card(
+				T("Start as Administrator (Task Scheduler)", "Автозапуск с правами администратора"),
+				T("Enables conversion inside elevated apps without UAC prompts on logon.", "Позволяет работать в окнах от админа без окна UAC при входе в систему."),
+				elevatedRight,
+				glyph: "\uE7EF"
 			));
 
 			root.Children.Add(Card(
 				T("Pause Switcher", "Приостановить Switcher"),
 				T("Temporarily ignores the global hotkey without closing the app.", "Временно отключает перехват хоткея без выхода из программы."),
-				Toggle(_keyboardHook?.IsPaused == true, _ => TogglePause()),
+				Toggle(_keyboardHook?.IsPaused == true, _ => TogglePause(deferRebuild: true)),
 				glyph: "\uE769"
 			));
 		}
@@ -161,6 +211,15 @@ namespace Switcher {
 				glyph: "\uE8AB"
 			));
 
+			int? bufferVk = _keyboardHook?.GetBufferToggleVirtualKey();
+			string bufferKeyLabel = bufferVk.HasValue ? KeyboardHookService.FormatVirtualKey(bufferVk.Value) : "—";
+			root.Children.Add(Card(
+				T("Clipboard conversion mode", "Режим конвертации буфера обмена"),
+				T("While holding the main hotkey, hover the Clipboard pill below the wheel or tap the shortcut to convert clipboard text without pasting.", "При открытом колесе наведите на пилюлю «Буфер» под диском или нажмите клавишу, чтобы перекодировать только буфер обмена."),
+				Badge(bufferKeyLabel, BadgeTone.Accent),
+				glyph: "\uE77F"
+			));
+
 			root.Children.Add(SectionHeader(T("Timing & modifiers", "Задержка и модификаторы")));
 
 			root.Children.Add(Card(
@@ -188,7 +247,7 @@ namespace Switcher {
 					SaveConfigWithNotice();
 					_keyboardHook?.SetConfig(_config);
 					_keyboardHook?.ClearPressedKeys();
-					RebuildUi();
+					ScheduleDeferredRebuild(260);
 				}),
 				glyph: "\uE92E"
 			));
@@ -198,7 +257,7 @@ namespace Switcher {
 			AddPageHeader(
 				root,
 				T("Wheel & languages", "Колесо и языки"),
-				T("Choose active languages and their order. The first slice after your current layout is selected by default.", "Выберите активные языки и их порядок. Первый сектор после текущей раскладки выбран по умолчанию.")
+				T("Customize wheel size, colors, animations, and active language order.", "Настройте размер, цвета, анимации колеса и состав активных языков.")
 			);
 
 			if (_layoutConverter == null)
@@ -214,52 +273,43 @@ namespace Switcher {
 					_layoutConverter.Reload(_config.UseDynamicSystemLayouts);
 					_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
 					SaveConfigWithNotice();
+					RebuildTrayContextMenu();
 					RebuildUi();
 				},
 				glyph: "\uE72C"
 			));
 
-			var openLayouts = UiControls.Button(
-				T("Open layouts.yaml", "Открыть layouts.yaml"),
-				OpenLayoutsYaml,
-				glyph: "\uE8A5"
+			var editKbBtn = UiControls.Button(
+				T("Edit keyboard maps", "Редактор клавиш"),
+				() => SelectPage(SettingsPage.Keyboard),
+				glyph: "\uE92E"
 			);
-			openLayouts.Margin = new Thickness(8, 0, 0, 0);
-			toolbar.Children.Add(openLayouts);
+			editKbBtn.Margin = new Thickness(8, 0, 0, 0);
+			toolbar.Children.Add(editKbBtn);
 			root.Children.Add(toolbar);
 
 			var (active, available) = PartitionLayouts(_config.LayoutLoop, _layoutConverter.AvailableLayouts);
-			var previewItems = active
-				.Select(name => new RadialMenuItem(name, _layoutConverter.GetDisplayCode(name), Loc.FormatLayoutName(name)))
-				.ToList();
-			string? previewSourceCode = previewItems.Count >= 2 ? previewItems[^1].DisplayCode : null;
 
 			var split = new Grid();
-			split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 280 });
+			split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 300 });
 			split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(20) });
-			split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star), MinWidth = 300 });
+			split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star), MinWidth = 310 });
 
 			var leftCol = new StackPanel();
-			var preview = RadialMenuWindow.CreatePreview(
-				previewItems,
-				_previewSliceIndex,
-				previewSourceCode,
-				idx => _previewSliceIndex = idx
-			);
-			preview.MaxWidth = 310;
-			preview.MaxHeight = 310;
+			_wheelPreviewHost = new ContentControl();
+			RefreshWheelPreview();
 
 			leftCol.Children.Add(new Border {
 				Background = Theme.Card,
 				BorderBrush = Theme.CardBorder,
 				BorderThickness = new Thickness(1),
 				CornerRadius = new CornerRadius(12),
-				Padding = new Thickness(12),
-				Child = preview
+				Padding = new Thickness(10),
+				Child = _wheelPreviewHost
 			});
 
 			var hint = Text(
-				T("Hover a slice to preview the hub. At least 2 languages stay active.", "Наведите на сектор для предпросмотра центра. Активно должно быть минимум 2 языка."),
+				T("Hover slices or click the Clipboard pill to preview. Drag sliders and colors for live updates.", "Наведите на секторы или нажмите «Буфер» для проверки. Размер и цвета обновляются в реальном времени."),
 				12,
 				brush: Theme.Muted
 			);
@@ -269,13 +319,48 @@ namespace Switcher {
 
 			var rightCol = new StackPanel();
 			var rowsPanel = new StackPanel();
+			_languageRowsPanel = rowsPanel;
 			bool canRemove = active.Count > 2;
 
-			for (int i = 0; i < active.Count; i++) {
+			for (int i = 0; i < active.Count; i++)
 				rowsPanel.Children.Add(BuildLanguageRow(active[i], isActive: true, index: i, activeCount: active.Count, canRemove, separator: i > 0));
-			}
-			for (int i = 0; i < available.Count; i++) {
+			for (int i = 0; i < available.Count; i++)
 				rowsPanel.Children.Add(BuildLanguageRow(available[i], isActive: false, index: -1, activeCount: active.Count, canRemove: true, separator: active.Count + i > 0));
+
+			if (_pendingLanguageRowY != null) {
+				var oldPositions = _pendingLanguageRowY;
+				string? priorityName = _animatedLanguageName;
+				_pendingLanguageRowY = null;
+				_animatedLanguageName = null;
+
+				// FLIP animation: invert each row's Y offset from its previous slot and glide to 0.
+				rowsPanel.Loaded += (_, _) => {
+					var duration = TimeSpan.FromMilliseconds(280);
+					var ease = new System.Windows.Media.Animation.QuarticEase {
+						EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut
+					};
+					foreach (UIElement child in rowsPanel.Children) {
+						if (child is not FrameworkElement fe || fe.Tag is not string name)
+							continue;
+						if (!oldPositions.TryGetValue(name, out double oldY))
+							continue;
+
+						double newY = fe.TranslatePoint(new Point(0, 0), rowsPanel).Y;
+						double deltaY = oldY - newY;
+						if (Math.Abs(deltaY) < 0.5)
+							continue;
+
+						bool isMovedItem = priorityName != null && string.Equals(name, priorityName, StringComparison.OrdinalIgnoreCase);
+						Panel.SetZIndex(fe, isMovedItem ? 2 : 0);
+
+						var tr = new TranslateTransform(0, deltaY);
+						fe.RenderTransform = tr;
+						tr.BeginAnimation(
+							TranslateTransform.YProperty,
+							new System.Windows.Media.Animation.DoubleAnimation(deltaY, 0, duration) { EasingFunction = ease }
+						);
+					}
+				};
 			}
 
 			rightCol.Children.Add(new Border {
@@ -284,12 +369,299 @@ namespace Switcher {
 				BorderThickness = new Thickness(1),
 				CornerRadius = new CornerRadius(12),
 				Padding = new Thickness(6, 4, 6, 4),
+				ClipToBounds = true,
 				Child = rowsPanel
 			});
 			Grid.SetColumn(rightCol, 2);
 			split.Children.Add(rightCol);
-
 			root.Children.Add(split);
+
+			root.Children.Add(SectionHeader(T("Wheel appearance", "Внешний вид колеса")));
+
+			root.Children.Add(Card(
+				T("Wheel size", "Размер колеса"),
+				T("Scales the radial menu from compact (70%) to large (150%).", "Масштаб радиального меню от компактного (70%) до крупного (150%)."),
+				Slider(
+					70,
+					150,
+					5,
+					_config.WheelSizePercent,
+					v => $"{v}%",
+					v => {
+						_config.WheelSizePercent = v;
+						RefreshWheelPreview();
+					},
+					() => SaveConfigWithNotice()
+				),
+				glyph: "\uE740"
+			));
+
+			root.Children.Add(Card(
+				T("Wheel animations", "Анимации колеса"),
+				T("Smooth open transition and slice pop-out. Disable for instant response.", "Плавное появление и выдвижение активного сектора. Отключите для мгновенного отклика."),
+				Toggle(_config.WheelAnimations, v => {
+					_config.WheelAnimations = v;
+					SaveConfigWithNotice();
+				}),
+				glyph: "\uE945"
+			));
+
+			root.Children.Add(SectionHeader(T("Custom colors", "Настройка цветов")));
+
+			root.Children.Add(BuildColorCard(
+				T("Accent (active slice)", "Акцент (активный сектор)"),
+				_config.WheelAccentColor,
+				Theme.WheelAccentColorValue,
+				hex => _config.WheelAccentColor = hex
+			));
+			root.Children.Add(BuildColorCard(
+				T("Disc & hub background", "Фон диска и центра"),
+				_config.WheelBackgroundColor,
+				Theme.WheelBackgroundColorValue,
+				hex => _config.WheelBackgroundColor = hex
+			));
+			root.Children.Add(BuildColorCard(
+				T("Inactive slices", "Фон неактивных секторов"),
+				_config.WheelSliceColor,
+				Theme.WheelSliceColorValue,
+				hex => _config.WheelSliceColor = hex
+			));
+			root.Children.Add(BuildColorCard(
+				T("Wheel text", "Цвет текста колеса"),
+				_config.WheelTextColor,
+				Theme.WheelTextColorValue,
+				hex => _config.WheelTextColor = hex
+			));
+		}
+
+		private Border BuildColorCard(
+			string title,
+			string? configuredHex,
+			Color effectiveColor,
+			Action<string?> setter
+		) {
+			var swatch = new Border {
+				Width = 24,
+				Height = 24,
+				CornerRadius = new CornerRadius(6),
+				Background = new SolidColorBrush(effectiveColor),
+				BorderBrush = Theme.CardBorder,
+				BorderThickness = new Thickness(1),
+				Margin = new Thickness(0, 0, 8, 0)
+			};
+
+			var hexLabel = Text(configuredHex ?? T("Theme default", "Из темы"), 12, brush: Theme.Secondary, wrap: false);
+			hexLabel.FontFamily = configuredHex != null ? Theme.MonoFont : Theme.UiFont;
+			hexLabel.VerticalAlignment = VerticalAlignment.Center;
+
+			var triggerContent = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+			triggerContent.Children.Add(swatch);
+			triggerContent.Children.Add(hexLabel);
+
+			var triggerBtn = new Border {
+				Background = Theme.Page,
+				BorderBrush = Theme.CardBorder,
+				BorderThickness = new Thickness(1),
+				CornerRadius = new CornerRadius(8),
+				Padding = new Thickness(8, 4, 10, 4),
+				Cursor = Cursors.Hand,
+				Child = triggerContent
+			};
+			triggerBtn.MouseEnter += (_, _) => triggerBtn.Background = Theme.Hover;
+			triggerBtn.MouseLeave += (_, _) => triggerBtn.Background = Theme.Page;
+			triggerBtn.MouseLeftButtonUp += (_, e) => {
+				e.Handled = true;
+				OpenColorPickerModal(title, configuredHex, effectiveColor, setter);
+			};
+
+			var controls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+			controls.Children.Add(triggerBtn);
+
+			if (configuredHex != null) {
+				var resetBtn = IconButton("\uE777", T("Reset to theme default", "Сбросить к теме"), () => {
+					setter(null);
+					ApplyAppearanceAndLocale();
+					SaveConfigWithNotice();
+					RebuildUi();
+				});
+				resetBtn.Margin = new Thickness(6, 0, 0, 0);
+				controls.Children.Add(resetBtn);
+			}
+
+			return Card(title, null, controls, glyph: "\uE790");
+		}
+
+		private void RefreshWheelPreview() {
+			if (_wheelPreviewHost == null || _layoutConverter == null)
+				return;
+
+			var (active, _) = PartitionLayouts(_config.LayoutLoop, _layoutConverter.AvailableLayouts);
+			var previewItems = active
+				.Select(name => new RadialMenuItem(name, _layoutConverter.GetDisplayCode(name), Loc.FormatLayoutName(name)))
+				.ToList();
+			string? previewSourceCode = previewItems.Count >= 2 ? previewItems[^1].DisplayCode : null;
+
+			_wheelPreviewHost.Content = RadialMenuWindow.CreatePreview(
+				previewItems,
+				_previewSliceIndex,
+				previewSourceCode,
+				_config.WheelSizePercent,
+				idx => _previewSliceIndex = idx
+			);
+		}
+
+		private void BuildKeyboardPage(Panel root) {
+			AddPageHeader(
+				root,
+				T("Keyboard layouts", "Клавиатура и раскладки"),
+				T("Edit short display codes (EN, RU) and remap individual keys on a physical keyboard layout.", "Редактируйте короткие коды (EN, RU) и сопоставление отдельных клавиш на визуальной клавиатуре.")
+			);
+
+			if (_layoutConverter == null)
+				return;
+
+			if (!string.IsNullOrEmpty(_inlineNoticeText))
+				root.Children.Add(NoticeBanner(_inlineNoticeText, _inlineNoticeTone));
+
+			var allLayouts = _layoutConverter.AvailableLayouts.ToList();
+			if (allLayouts.Count == 0)
+				return;
+
+			if (string.IsNullOrEmpty(_selectedEditorLayout) ||
+				!allLayouts.Contains(_selectedEditorLayout, StringComparer.OrdinalIgnoreCase)) {
+				_selectedEditorLayout = allLayouts[0];
+				_selectedEditorScanCode = null;
+			}
+
+			var snapshot = _layoutConverter.GetLayoutSnapshot(_selectedEditorLayout);
+			if (!snapshot.HasValue)
+				return;
+
+			var (displayCode, baseToLayout, keyOverrides, isSystem) = snapshot.Value;
+
+			var selectorWrap = new WrapPanel { Margin = new Thickness(0, 6, 0, 12) };
+			foreach (string layout in allLayouts) {
+				bool active = string.Equals(layout, _selectedEditorLayout, StringComparison.OrdinalIgnoreCase);
+				string captured = layout;
+				var chip = new Border {
+					Background = active ? Theme.AccentGradient : Theme.Card,
+					BorderBrush = active ? Brushes.Transparent : Theme.CardBorder,
+					BorderThickness = new Thickness(1),
+					CornerRadius = new CornerRadius(7),
+					Padding = new Thickness(10, 5, 10, 6),
+					Margin = new Thickness(0, 0, 6, 6),
+					Cursor = Cursors.Hand,
+					Child = Text(
+						$"{_layoutConverter.GetDisplayCode(layout)} · {Loc.FormatLayoutName(layout)}",
+						12.5,
+						active ? FontWeights.SemiBold : FontWeights.Normal,
+						active ? Theme.TextOnAccent : Theme.Text,
+						wrap: false
+					)
+				};
+				chip.MouseLeftButtonUp += (_, e) => {
+					e.Handled = true;
+					_selectedEditorLayout = captured;
+					_selectedEditorScanCode = null;
+					_inlineNoticeText = null;
+					RebuildUi();
+				};
+				selectorWrap.Children.Add(chip);
+			}
+			root.Children.Add(selectorWrap);
+
+			var codeBox = TextField(displayCode, maxLength: 4);
+			codeBox.Width = 74;
+			codeBox.Height = 30;
+			codeBox.FontFamily = Theme.MonoFont;
+			codeBox.TextAlignment = TextAlignment.Center;
+
+			void SaveCode() {
+				if (_layoutConverter.SaveLayoutCustomization(_selectedEditorLayout, codeBox.Text, keyOverrides)) {
+					RebuildTrayContextMenu();
+					ShowInlineNotice(T("Display code saved to layouts.yaml.", "Короткий код сохранён в layouts.yaml."), BadgeTone.Success);
+				} else {
+					ShowInlineNotice(T("Failed to save layouts.yaml.", "Не удалось сохранить layouts.yaml."), BadgeTone.Error);
+				}
+			}
+
+			codeBox.KeyDown += (_, e) => {
+				if (e.Key == Key.Enter) {
+					e.Handled = true;
+					SaveCode();
+				}
+			};
+
+			var codeControls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+			codeControls.Children.Add(codeBox);
+			var saveCodeBtn = UiControls.Button(T("Save", "Сохранить"), SaveCode, primary: true, compact: true);
+			saveCodeBtn.Margin = new Thickness(8, 0, 0, 0);
+			codeControls.Children.Add(saveCodeBtn);
+
+			var resetLayoutBtn = UiControls.Button(T("Reset layout", "Сбросить"), () => {
+				if (_layoutConverter.ResetLayoutCustomization(_selectedEditorLayout)) {
+					_selectedEditorScanCode = null;
+					RebuildTrayContextMenu();
+					ShowInlineNotice(T("Layout overrides reset.", "Пользовательские правки раскладки сброшены."), BadgeTone.Neutral);
+				}
+			}, compact: true, glyph: "\uE777");
+			resetLayoutBtn.Margin = new Thickness(8, 0, 0, 0);
+			codeControls.Children.Add(resetLayoutBtn);
+
+			root.Children.Add(Card(
+				$"{Loc.FormatLayoutName(_selectedEditorLayout)} ({(isSystem ? "Windows HKL" : "YAML")})",
+				T("Wheel badge code (1–4 chars) and key overrides saved in layouts.yaml.", "Код на секторе колеса (1–4 символа) и правки клавиш сохраняются в layouts.yaml."),
+				codeControls,
+				glyph: "\uE8A5"
+			));
+
+			var layerBar = new DockPanel { Margin = new Thickness(0, 8, 0, 10) };
+			var openYamlBtn = UiControls.Button(T("Open layouts.yaml", "Открыть layouts.yaml"), OpenLayoutsYaml, compact: true, glyph: "\uE8A5");
+			DockPanel.SetDock(openYamlBtn, Dock.Right);
+			layerBar.Children.Add(openYamlBtn);
+
+			var layerToggle = Segmented<bool>(
+				[(T("Normal layer", "Обычный слой"), false), (T("Shift layer", "Слой Shift"), true)],
+				_editorShiftLayer,
+				v => {
+					_editorShiftLayer = v;
+					RebuildUi();
+				}
+			);
+			layerToggle.HorizontalAlignment = HorizontalAlignment.Left;
+			layerBar.Children.Add(layerToggle);
+			root.Children.Add(layerBar);
+
+			root.Children.Add(KeyboardEditorControl.Build(
+				baseToLayout,
+				keyOverrides,
+				_editorShiftLayer,
+				_selectedEditorScanCode,
+				scanCode => {
+					_selectedEditorScanCode = scanCode;
+					RebuildUi();
+				},
+				(baseNormal, baseShift, nextNormal, nextShift) => {
+					var updated = new Dictionary<char, char>(keyOverrides);
+					if (nextNormal.HasValue)
+						updated[baseNormal] = nextNormal.Value;
+					if (nextShift.HasValue)
+						updated[baseShift] = nextShift.Value;
+
+					if (_layoutConverter.SaveLayoutCustomization(_selectedEditorLayout, displayCode, updated))
+						ShowInlineNotice(T("Key mapping updated.", "Сопоставление клавиши обновлено."), BadgeTone.Success);
+					else
+						ShowInlineNotice(T("Failed to save layouts.yaml.", "Не удалось сохранить layouts.yaml."), BadgeTone.Error);
+				},
+				(baseNormal, baseShift) => {
+					var updated = new Dictionary<char, char>(keyOverrides);
+					updated.Remove(baseNormal);
+					updated.Remove(baseShift);
+
+					if (_layoutConverter.SaveLayoutCustomization(_selectedEditorLayout, displayCode, updated))
+						ShowInlineNotice(T("Key reset to default.", "Клавиша сброшена к значению по умолчанию."), BadgeTone.Neutral);
+				}
+			));
 		}
 
 		private Border BuildLanguageRow(
@@ -330,18 +702,24 @@ namespace Switcher {
 			var rightControls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 			if (isActive) {
 				rightControls.Children.Add(IconButton("\uE70E", T("Move up", "Выше"), () => {
+					CaptureLanguageRowPositions();
+					_animatedLanguageName = layoutName;
 					var loop = _config.LayoutLoop.ToList();
 					MoveItemUp(loop, index);
 					_config.LayoutLoop = loop;
 					SaveConfigWithNotice();
+					RebuildTrayContextMenu();
 					RebuildUi();
 				}, enabled: index > 0));
 
 				rightControls.Children.Add(IconButton("\uE70D", T("Move down", "Ниже"), () => {
+					CaptureLanguageRowPositions();
+					_animatedLanguageName = layoutName;
 					var loop = _config.LayoutLoop.ToList();
 					MoveItemDown(loop, index);
 					_config.LayoutLoop = loop;
 					SaveConfigWithNotice();
+					RebuildTrayContextMenu();
 					RebuildUi();
 				}, enabled: index < activeCount - 1));
 			}
@@ -356,8 +734,15 @@ namespace Switcher {
 				}
 
 				_config.LayoutLoop = loop;
+				_animatedLanguageName = layoutName;
 				SaveConfigWithNotice();
-				Dispatcher.BeginInvoke(RebuildUi, System.Windows.Threading.DispatcherPriority.Background);
+				RebuildTrayContextMenu();
+				RefreshWheelPreview();
+				row.BeginAnimation(UIElement.OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(
+					enabledState ? 1.0 : 0.65,
+					TimeSpan.FromMilliseconds(230)
+				));
+				ScheduleDeferredRebuild(260, captureLanguageRows: true);
 			}, enabled: !isActive || canRemove);
 			toggle.Margin = new Thickness(6, 0, 4, 0);
 			rightControls.Children.Add(toggle);
@@ -378,6 +763,8 @@ namespace Switcher {
 			row.Children.Add(nameStack);
 
 			return new Border {
+				Tag = layoutName,
+				Background = Theme.Card,
 				BorderBrush = Theme.CardBorder,
 				BorderThickness = new Thickness(0, separator ? 1 : 0, 0, 0),
 				Child = row
@@ -543,8 +930,11 @@ namespace Switcher {
 			AddPageHeader(
 				root,
 				T("Advanced", "Дополнительно"),
-				T("Clipboard timing, Windows layout extraction, data files, and diagnostics.", "Тайминги буфера обмена, чтение системных раскладок, файлы и диагностика.")
+				T("Clipboard timing, Windows layout extraction, portable storage, and updates.", "Тайминги буфера обмена, системные раскладки, портативный режим и обновления.")
 			);
+
+			if (!string.IsNullOrEmpty(_inlineNoticeText))
+				root.Children.Add(NoticeBanner(_inlineNoticeText, _inlineNoticeTone));
 
 			root.Children.Add(SectionHeader(T("Engine & timings", "Движок и тайминги"), topMargin: 12));
 
@@ -557,6 +947,7 @@ namespace Switcher {
 					if (_layoutConverter != null)
 						_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
 					SaveConfigWithNotice();
+					RebuildTrayContextMenu();
 				}),
 				glyph: "\uE92E"
 			));
@@ -591,12 +982,20 @@ namespace Switcher {
 				glyph: "\uE77F"
 			));
 
-			root.Children.Add(SectionHeader(T("Files & diagnostics", "Файлы и диагностика")));
+			root.Children.Add(SectionHeader(T("Storage & files", "Хранилище и файлы")));
+
+			bool portableActive = ConfigService.IsPortableMode;
+			root.Children.Add(Card(
+				T("Portable mode", "Портативный режим"),
+				T("Stores config.yaml, layouts.yaml, and log.txt next to Switcher.exe instead of %AppData%.", "Хранит config.yaml, layouts.yaml и log.txt рядом с Switcher.exe вместо %AppData%."),
+				Toggle(portableActive, TogglePortableMode),
+				glyph: "\uE88E"
+			));
 
 			var fileButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
-			fileButtons.Children.Add(UiControls.Button(T("Open data folder", "Папка данных"), () => OpenPath(LogService.LogDirectory), glyph: "\uE8B7"));
+			fileButtons.Children.Add(UiControls.Button(T("Open data folder", "Папка данных"), () => OpenPath(ConfigService.DataDirectory), glyph: "\uE8B7"));
 
-			var openConfig = UiControls.Button("config.yaml", () => OpenPath(ConfigService.AppDataConfigPath), glyph: "\uE8A5");
+			var openConfig = UiControls.Button("config.yaml", () => OpenPath(ConfigService.ActiveConfigPath), glyph: "\uE8A5");
 			openConfig.Margin = new Thickness(8, 0, 0, 0);
 			fileButtons.Children.Add(openConfig);
 
@@ -606,10 +1005,41 @@ namespace Switcher {
 
 			root.Children.Add(Card(
 				T("Configuration & logs", "Конфигурация и журнал"),
-				LogService.LogDirectory,
-				null,
+				ConfigService.DataDirectory,
+				Badge(portableActive ? "Portable" : "AppData", portableActive ? BadgeTone.Accent : BadgeTone.Neutral),
 				below: fileButtons,
 				glyph: "\uE8B7"
+			));
+
+			root.Children.Add(SectionHeader(T("Updates & status", "Обновления и статус")));
+
+			var updateRight = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+			if (_lastUpdateCheck is { Status: UpdateCheckStatus.UpdateAvailable, ReleaseUrl: not null } avail) {
+				var openRel = UiControls.Button(T($"Download v{avail.LatestVersion}", $"Скачать v{avail.LatestVersion}"), () => OpenPath(avail.ReleaseUrl), primary: true, compact: true, glyph: "\uE896");
+				openRel.Margin = new Thickness(0, 0, 8, 0);
+				updateRight.Children.Add(openRel);
+			}
+			updateRight.Children.Add(UiControls.Button(
+				_isCheckingUpdates ? T("Checking...", "Проверка...") : T("Check for updates", "Проверить обновления"),
+				() => {
+					if (!_isCheckingUpdates)
+						_ = CheckUpdatesAsync();
+				},
+				glyph: "\uE72C"
+			));
+
+			string updateDesc = _lastUpdateCheck switch {
+				{ Status: UpdateCheckStatus.UpToDate } => T($"You have the latest version ({_versionText}).", $"Установлена последняя версия ({_versionText})."),
+				{ Status: UpdateCheckStatus.UpdateAvailable } u => T($"New version v{u.LatestVersion} is available on GitHub.", $"Доступна новая версия v{u.LatestVersion} на GitHub."),
+				{ Status: UpdateCheckStatus.Error } err => T($"Update check failed: {err.ErrorMessage}", $"Не удалось проверить обновления: {err.ErrorMessage}"),
+				_ => T("Manual check via GitHub Releases API (no background network requests).", "Проверка вручную через GitHub Releases API (без фоновых запросов).")
+			};
+
+			root.Children.Add(Card(
+				T("Updates", "Обновления"),
+				updateDesc,
+				updateRight,
+				glyph: "\uE895"
 			));
 
 			bool hookOk = _keyboardHook?.IsHookInstalled == true;
@@ -618,38 +1048,87 @@ namespace Switcher {
 			string hookText = !hookOk ? T("Error", "Ошибка") : paused ? T("Paused", "На паузе") : T("Active", "Активен");
 
 			bool isAdmin = IsProcessElevated();
-			var statusBadges = new StackPanel { Orientation = Orientation.Horizontal };
-			statusBadges.Children.Add(Badge(hookText, hookTone));
+			var statusRight = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+			statusRight.Children.Add(Badge(hookText, hookTone));
 			var adminBadge = Badge(isAdmin ? T("Administrator", "Администратор") : T("Standard", "Обычный"), isAdmin ? BadgeTone.Accent : BadgeTone.Neutral);
 			adminBadge.Margin = new Thickness(6, 0, 0, 0);
-			statusBadges.Children.Add(adminBadge);
+			statusRight.Children.Add(adminBadge);
+
+			UIElement? adminBelow = null;
+			if (!isAdmin) {
+				var restartBtn = UiControls.Button(T("Restart as Administrator", "Перезапустить от администратора"), () => {
+					if (Application.Current is App app && !app.RestartAsAdministrator())
+						ShowInlineNotice(T("Administrator elevation was canceled.", "Запуск от имени администратора отменён."), BadgeTone.Warning);
+				}, glyph: "\uE7EF");
+				restartBtn.Margin = new Thickness(0, 10, 0, 0);
+				adminBelow = restartBtn;
+			}
 
 			root.Children.Add(Card(
 				$"Switcher {_versionText}",
 				T(
-					"Runs locally without network requests. Elevated target windows require running Switcher as Administrator.",
-					"Работает полностью локально. Для окон с правами администратора требуется запуск Switcher от имени администратора."
+					"Runs locally without background network traffic. Elevated target windows require Administrator privileges.",
+					"Работает локально без фонового трафика. Для окон от администратора требуются права администратора."
 				),
-				statusBadges,
+				statusRight,
+				below: adminBelow,
 				glyph: "\uE946"
 			));
 		}
 
+		private void TogglePortableMode(bool enable) {
+			try {
+				if (enable) {
+					File.WriteAllText(ConfigService.PortableMarkerPath, "");
+					_config.PortableMode = true;
+					ConfigService.Save(_config, ConfigService.LocalConfigPath);
+					ShowInlineNotice(T("Portable mode enabled. Files will be stored next to Switcher.exe.", "Портативный режим включён. Файлы хранятся рядом с Switcher.exe."), BadgeTone.Success);
+				} else {
+					if (File.Exists(ConfigService.PortableMarkerPath))
+						File.Delete(ConfigService.PortableMarkerPath);
+					_config.PortableMode = false;
+					ConfigService.Save(_config, ConfigService.AppDataConfigPath);
+					if (File.Exists(ConfigService.LocalConfigPath))
+						ConfigService.Save(_config, ConfigService.LocalConfigPath);
+					ShowInlineNotice(T("Switched to %AppData%\\Switcher storage.", "Хранилище переключено на %AppData%\\Switcher."), BadgeTone.Neutral);
+				}
+			} catch (Exception ex) {
+				LogService.Warn($"Failed to toggle portable mode: {ex.Message}");
+				ShowInlineNotice(
+					T("Cannot write to the application directory (may require Administrator rights).", "Нет прав на запись в папку программы (для Program Files нужны права администратора)."),
+					BadgeTone.Error
+				);
+			}
+		}
+
+		private async Task CheckUpdatesAsync() {
+			_isCheckingUpdates = true;
+			RebuildUi();
+
+			_lastUpdateCheck = await UpdateService.CheckLatestAsync(GetCurrentVersion());
+			_isCheckingUpdates = false;
+			if (IsVisible && _page == SettingsPage.Advanced)
+				RebuildUi();
+		}
+
 		private static void OpenLayoutsYaml() {
-			string appData = Path.Combine(LogService.LogDirectory, "layouts.yaml");
+			string primary = Path.Combine(ConfigService.DataDirectory, "layouts.yaml");
 			string local = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layouts.yaml");
-			OpenPath(File.Exists(appData) ? appData : local);
+			OpenPath(File.Exists(primary) ? primary : local);
 		}
 
 		private static void OpenPath(string path) {
 			try {
-				if (Directory.Exists(path)) {
+				if (path.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+					path.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) {
+					Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+				} else if (Directory.Exists(path)) {
 					Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
 				} else if (File.Exists(path)) {
 					Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
 				} else {
-					Directory.CreateDirectory(LogService.LogDirectory);
-					Process.Start(new ProcessStartInfo("explorer.exe", $"\"{LogService.LogDirectory}\"") { UseShellExecute = true });
+					Directory.CreateDirectory(ConfigService.DataDirectory);
+					Process.Start(new ProcessStartInfo("explorer.exe", $"\"{ConfigService.DataDirectory}\"") { UseShellExecute = true });
 				}
 			} catch (Exception ex) {
 				LogService.Warn($"Failed to open path '{path}': {ex.Message}");

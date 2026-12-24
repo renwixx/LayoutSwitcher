@@ -1,9 +1,11 @@
 <Window x:Class="Switcher.RadialMenuWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Language Selection" Height="322" Width="322"
+        Title="Language Selection" Height="366" Width="322"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ShowActivated="False" Focusable="False"
         MouseDown="Window_MouseDown">
-    <Canvas x:Name="MainCanvas" Width="322" Height="322" />
+    <Viewbox Stretch="Uniform">
+        <Canvas x:Name="MainCanvas" Width="322" Height="366" />
+    </Viewbox>
 </Window>

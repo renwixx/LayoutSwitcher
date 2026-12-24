@@ -286,6 +286,45 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public void ProcessKeyEvent_BufferToggleKeyPressedWhileHeld_FiresBufferModeToggleAndFallsBackToSpaceWhenTabBusy() {
+			// Given: main hotkey LCtrl+Q, NavigationKey not set -> Tab toggles buffer mode
+			var config = new AppConfig { HotkeyKeys = [VK_LCTRL, VK_Q] };
+			var (service, platform) = CreateService(config);
+			using var _ = service;
+			int bufferToggleCount = 0;
+			service.BufferModeTogglePressed += () => bufferToggleCount++;
+
+			Assert.Equal(VK_TAB, service.GetBufferToggleVirtualKey());
+
+			// When: hold Ctrl+Q and tap Tab
+			PressKey(service, platform, VK_LCTRL);
+			PressKey(service, platform, VK_Q);
+			bool actualTabEaten = PressKey(service, platform, VK_TAB);
+			ReleaseKey(service, platform, VK_TAB);
+			ReleaseKey(service, platform, VK_Q);
+			ReleaseKey(service, platform, VK_LCTRL);
+
+			// Then
+			Assert.True(actualTabEaten);
+			Assert.Equal(1, bufferToggleCount);
+
+			// When: NavigationKey is Tab -> buffer toggle falls back to Space
+			config.NavigationKey = VK_TAB;
+			service.SetConfig(config);
+			Assert.Equal(VK_SPACE, service.GetBufferToggleVirtualKey());
+
+			PressKey(service, platform, VK_LCTRL);
+			PressKey(service, platform, VK_Q);
+			bool actualSpaceEaten = PressKey(service, platform, VK_SPACE);
+			ReleaseKey(service, platform, VK_SPACE);
+			ReleaseKey(service, platform, VK_Q);
+			ReleaseKey(service, platform, VK_LCTRL);
+
+			Assert.True(actualSpaceEaten);
+			Assert.Equal(2, bufferToggleCount);
+		}
+
+		[Fact]
 		public void Dispose_CalledTwice_DoesNotThrow() {
 			// Given
 			var (service, _) = CreateService();

@@ -628,6 +628,77 @@ namespace Switcher.Tests {
 			}
 		}
 
+		[Fact]
+		public void GetLocalizedStatusForOutcome_RussianLocale_ReturnsLocalizedCopyTimeout() {
+			// Given
+			UiLanguage original = Loc.Current;
+			try {
+				Loc.Apply("ru");
+
+				// When
+				string actualTimeout = MainWindow.GetLocalizedStatusForOutcome(SwitchOutcome.CopyTimeout);
+				string actualSwitched = MainWindow.GetLocalizedStatusForOutcome(SwitchOutcome.Switched);
+
+				// Then
+				Assert.Equal("Ничего не скопировано", actualTimeout);
+				Assert.Equal("Текст заменён", actualSwitched);
+				Assert.Contains("Ctrl+C", MainWindow.GetLocalizedStatusTooltipForOutcome(SwitchOutcome.CopyTimeout));
+			} finally {
+				Loc.Apply(original == UiLanguage.Russian ? "ru" : "en");
+			}
+		}
+
+		[Theory]
+		[InlineData(161, 340, true)]   // center of bottom buffer pill
+		[InlineData(161, 161, false)]  // center of wheel disc
+		[InlineData(300, 340, false)]  // flick right outside pill
+		[InlineData(161, 420, false)]  // far below pill
+		public void IsPointInBufferPill_VariousCanvasCoords_MatchesOnlyExactPillBounds(
+			double canvasX,
+			double canvasY,
+			bool expectedInside
+		) {
+			// When
+			bool actual = RadialMenuWindow.IsPointInBufferPill(canvasX, canvasY);
+
+			// Then
+			Assert.Equal(expectedInside, actual);
+		}
+
+		[Fact]
+		public void ColorPicker_HsvRgbRoundTrip_PreservesColorWithinRounding() {
+			// Given
+			var original = System.Windows.Media.Color.FromRgb(0x06, 0xB6, 0xD4);
+
+			// When
+			ColorPickerControl.RgbToHsv(original, out double h, out double s, out double v);
+			var actual = ColorPickerControl.HsvToRgb(h, s, v);
+
+			// Then
+			Assert.InRange(Math.Abs(actual.R - original.R), 0, 1);
+			Assert.InRange(Math.Abs(actual.G - original.G), 0, 1);
+			Assert.InRange(Math.Abs(actual.B - original.B), 0, 1);
+		}
+
+		[Theory]
+		[InlineData("{\"tag_name\":\"v1.5.0\",\"html_url\":\"https://github.com/renwixx/LayoutSwitcher/releases/tag/v1.5.0\"}", "1.3.0", UpdateCheckStatus.UpdateAvailable, "1.5.0")]
+		[InlineData("{\"tag_name\":\"1.3.0\",\"html_url\":\"https://example.com\"}", "1.3.0", UpdateCheckStatus.UpToDate, "1.3.0")]
+		[InlineData("{\"tag_name\":\"1.2.1\",\"html_url\":\"https://example.com\"}", "1.3.0", UpdateCheckStatus.UpToDate, "1.2.1")]
+		[InlineData("not-json", "1.3.0", UpdateCheckStatus.Error, null)]
+		public void UpdateService_ParseLatestRelease_ReturnsExpectedStatus(
+			string json,
+			string currentVer,
+			UpdateCheckStatus expectedStatus,
+			string? expectedVersion
+		) {
+			// When
+			var actual = UpdateService.ParseLatestRelease(json, Version.Parse(currentVer));
+
+			// Then
+			Assert.Equal(expectedStatus, actual.Status);
+			Assert.Equal(expectedVersion, actual.LatestVersion);
+		}
+
 		#endregion
 	}
 }

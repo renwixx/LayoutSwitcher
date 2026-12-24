@@ -80,6 +80,10 @@ namespace Switcher.UI {
 
 		private static Palette _palette = DarkPalette;
 		private static int _revision = 1;
+		private static Color? _customWheelAccent;
+		private static Color? _customWheelBg;
+		private static Color? _customWheelSlice;
+		private static Color? _customWheelText;
 
 		public static readonly FontFamily UiFont = new("Segoe UI Variable Text, Segoe UI");
 		public static readonly FontFamily DisplayFont = new("Segoe UI Variable Display, Segoe UI");
@@ -106,12 +110,6 @@ namespace Switcher.UI {
 		public static Brush Text => Solid(_palette.Text);
 		public static Brush Secondary => Solid(_palette.Secondary);
 		public static Brush Muted => Solid(_palette.Muted);
-		public static Brush Backdrop => Solid(_palette.Backdrop);
-		public static Brush BackdropEdge => Solid(_palette.BackdropEdge);
-		public static Brush Slice => Solid(_palette.Slice);
-		public static Brush SliceEdge => Solid(_palette.SliceEdge);
-		public static Brush Hub => Solid(_palette.Hub);
-		public static Brush HubEdge => Solid(_palette.HubEdge);
 		public static Brush Accent => Solid(_palette.Accent);
 		public static Brush AccentSoft => Solid(_palette.AccentSoft);
 
@@ -121,6 +119,39 @@ namespace Switcher.UI {
 			new Point(0, 0),
 			new Point(1, 1)
 		));
+
+		// Wheel-specific resolved colors (respect user custom overrides when configured).
+		public static Color WheelAccentColorValue => _customWheelAccent ?? _palette.Accent;
+		public static Color WheelBackgroundColorValue => _customWheelBg ?? Color.FromRgb(_palette.Backdrop.R, _palette.Backdrop.G, _palette.Backdrop.B);
+		public static Color WheelSliceColorValue => _customWheelSlice ?? _palette.Slice;
+		public static Color WheelTextColorValue => _customWheelText ?? (_customWheelSlice.HasValue ? ContrastText(_customWheelSlice.Value) : _palette.Text);
+
+		public static Brush WheelBackdrop => Solid(Color.FromArgb(0xF4, WheelBackgroundColorValue.R, WheelBackgroundColorValue.G, WheelBackgroundColorValue.B));
+		public static Brush WheelBackdropEdge => Solid(Color.FromArgb(0x48, WheelAccentColorValue.R, WheelAccentColorValue.G, WheelAccentColorValue.B));
+		public static Brush WheelSlice => Solid(WheelSliceColorValue);
+		public static Brush WheelSliceEdge => Solid(IsLightColor(WheelSliceColorValue)
+			? Color.FromArgb(0x22, 0x0F, 0x17, 0x2A)
+			: Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF));
+		public static Brush WheelHub => Solid(ShiftBrightness(WheelBackgroundColorValue, IsLightColor(WheelBackgroundColorValue) ? 0.04 : 0.03));
+		public static Brush WheelHubEdge => Solid(IsLightColor(WheelBackgroundColorValue)
+			? Color.FromArgb(0x24, 0x0F, 0x17, 0x2A)
+			: Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF));
+		public static Brush WheelText => Solid(WheelTextColorValue);
+		public static Brush WheelHubText => Solid(_customWheelText ?? (_customWheelBg.HasValue ? ContrastText(_customWheelBg.Value) : _palette.Text));
+		public static Brush WheelHubSubText => Solid(Color.FromArgb(0xB8,
+			(_customWheelText ?? (_customWheelBg.HasValue ? ContrastText(_customWheelBg.Value) : _palette.Secondary)).R,
+			(_customWheelText ?? (_customWheelBg.HasValue ? ContrastText(_customWheelBg.Value) : _palette.Secondary)).G,
+			(_customWheelText ?? (_customWheelBg.HasValue ? ContrastText(_customWheelBg.Value) : _palette.Secondary)).B));
+		public static Brush WheelAccent => Solid(WheelAccentColorValue);
+		public static Brush WheelTextOnAccent => Solid(ContrastText(WheelAccentColorValue));
+
+		public static LinearGradientBrush WheelAccentGradient {
+			get {
+				Color c1 = WheelAccentColorValue;
+				Color c2 = _customWheelAccent.HasValue ? ShiftBrightness(c1, -0.14) : _palette.AccentEnd;
+				return Freeze(new LinearGradientBrush(c1, c2, new Point(0, 0), new Point(1, 1)));
+			}
+		}
 
 		// Soft neutral radial backdrop halo rendered without DropShadowEffect so SoftwareOnly stays 60 FPS.
 		public static RadialGradientBrush WheelShadowBrush {
@@ -151,6 +182,37 @@ namespace Switcher.UI {
 			_revision++;
 		}
 
+		public static void ApplyWheelColors(string? accentHex, string? bgHex, string? sliceHex, string? textHex) {
+			Color? accent = TryParseHex(accentHex, out Color a) ? a : null;
+			Color? bg = TryParseHex(bgHex, out Color b) ? b : null;
+			Color? slice = TryParseHex(sliceHex, out Color s) ? s : null;
+			Color? text = TryParseHex(textHex, out Color t) ? t : null;
+
+			if (_customWheelAccent == accent && _customWheelBg == bg && _customWheelSlice == slice && _customWheelText == text)
+				return;
+
+			_customWheelAccent = accent;
+			_customWheelBg = bg;
+			_customWheelSlice = slice;
+			_customWheelText = text;
+			_revision++;
+		}
+
+		public static bool TryParseHex(string? hex, out Color color) {
+			color = default;
+			string? normalized = Services.ConfigService.NormalizeHexColor(hex);
+			if (normalized == null)
+				return false;
+
+			byte r = Convert.ToByte(normalized.Substring(1, 2), 16);
+			byte g = Convert.ToByte(normalized.Substring(3, 2), 16);
+			byte b = Convert.ToByte(normalized.Substring(5, 2), 16);
+			color = Color.FromRgb(r, g, b);
+			return true;
+		}
+
+		public static string ToHex(Color c) => $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+
 		public static bool ReadSystemDark() {
 			try {
 				using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
@@ -175,6 +237,17 @@ namespace Switcher.UI {
 				SetAttr();
 			else
 				window.SourceInitialized += (_, _) => SetAttr();
+		}
+
+		private static bool IsLightColor(Color c) =>
+			(0.299 * c.R + 0.587 * c.G + 0.114 * c.B) > 155;
+
+		private static Color ContrastText(Color bg) =>
+			IsLightColor(bg) ? Color.FromRgb(0x11, 0x18, 0x27) : Colors.White;
+
+		private static Color ShiftBrightness(Color c, double delta) {
+			byte Shift(byte ch) => (byte)Math.Clamp((int)Math.Round(ch + delta * 255), 0, 255);
+			return Color.FromRgb(Shift(c.R), Shift(c.G), Shift(c.B));
 		}
 
 		private static SolidColorBrush Solid(Color c) => Freeze(new SolidColorBrush(c));

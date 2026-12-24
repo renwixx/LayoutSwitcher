@@ -6,15 +6,47 @@ using YamlDotNet.Serialization.NamingConventions;
 namespace Switcher.Services {
 	public static class ConfigService {
 		public static string LocalConfigPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.yaml");
+		public static string PortableMarkerPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "portable");
 
-		public static string AppDataConfigPath => Path.Combine(
+		public static string AppDataDirectory => Path.Combine(
 			Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-			"Switcher",
-			"config.yaml"
+			"Switcher"
 		);
 
+		public static string AppDataConfigPath => Path.Combine(AppDataDirectory, "config.yaml");
+
+		public static bool IsPortableMode => DetectPortableMode(AppDomain.CurrentDomain.BaseDirectory);
+
+		public static string DataDirectory => IsPortableMode
+			? AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+			: AppDataDirectory;
+
+		public static string ActiveConfigPath => IsPortableMode ? LocalConfigPath : AppDataConfigPath;
+
+		internal static bool DetectPortableMode(string baseDirectory) {
+			try {
+				if (File.Exists(Path.Combine(baseDirectory, "portable")))
+					return true;
+
+				string localCfg = Path.Combine(baseDirectory, "config.yaml");
+				if (File.Exists(localCfg)) {
+					string content = File.ReadAllText(localCfg);
+					foreach (string line in content.Split('\n')) {
+						string trimmed = line.Trim();
+						if (trimmed.StartsWith("portableMode:", StringComparison.OrdinalIgnoreCase) &&
+							trimmed["portableMode:".Length..].Trim().Equals("true", StringComparison.OrdinalIgnoreCase)) {
+							return true;
+						}
+					}
+				}
+			} catch (Exception) {
+			}
+
+			return false;
+		}
+
 		public static AppConfig Load(out string? warning, string? filePath = null) =>
-			Load(out warning, filePath, AppDataConfigPath, LocalConfigPath);
+			Load(out warning, filePath, ActiveConfigPath, LocalConfigPath);
 
 		internal static AppConfig Load(out string? warning, string? filePath, string appDataPath, string localPath) {
 			warning = null;
@@ -43,10 +75,10 @@ namespace Switcher.Services {
 		public static AppConfig Load(string? filePath = null) => Load(out _, filePath);
 
 		public static bool Save(AppConfig config, string? filePath = null) =>
-			Save(config, filePath, Environment.CurrentDirectory, AppDataConfigPath);
+			Save(config, filePath, Environment.CurrentDirectory, ActiveConfigPath);
 
 		internal static bool Save(AppConfig config, string? filePath, string baseDirectory) =>
-			Save(config, filePath, baseDirectory, AppDataConfigPath);
+			Save(config, filePath, baseDirectory, ActiveConfigPath);
 
 		internal static bool Save(AppConfig config, string? filePath, string baseDirectory, string defaultAppDataPath) {
 			string targetPath = filePath == null
@@ -119,6 +151,11 @@ namespace Switcher.Services {
 			config.CopyTimeoutMs = Math.Clamp(config.CopyTimeoutMs, 100, 5000);
 			config.PasteRestoreDelayMs = Math.Clamp(config.PasteRestoreDelayMs, 50, 3000);
 			config.WheelDelayMs = Math.Clamp(config.WheelDelayMs, 0, 1000);
+			config.WheelSizePercent = Math.Clamp(config.WheelSizePercent, 70, 150);
+			config.WheelAccentColor = NormalizeHexColor(config.WheelAccentColor);
+			config.WheelBackgroundColor = NormalizeHexColor(config.WheelBackgroundColor);
+			config.WheelSliceColor = NormalizeHexColor(config.WheelSliceColor);
+			config.WheelTextColor = NormalizeHexColor(config.WheelTextColor);
 			config.Theme = NormalizeChoice(config.Theme, "system", "dark", "light");
 			config.Language = NormalizeChoice(config.Language, "system", "en", "ru");
 
@@ -167,6 +204,25 @@ namespace Switcher.Services {
 					.ToList();
 
 			return config;
+		}
+
+		public static string? NormalizeHexColor(string? value) {
+			if (string.IsNullOrWhiteSpace(value))
+				return null;
+
+			string clean = value.Trim();
+			if (clean.StartsWith('#'))
+				clean = clean[1..];
+
+			if (clean.Length != 6)
+				return null;
+
+			foreach (char c in clean) {
+				if (!Uri.IsHexDigit(c))
+					return null;
+			}
+
+			return "#" + clean.ToUpperInvariant();
 		}
 
 		private static string NormalizeChoice(string? value, params string[] allowed) {

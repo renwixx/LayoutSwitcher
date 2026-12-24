@@ -13,5 +13,6 @@
                         IconSource="/ico/icon.ico"
                         TrayMouseDoubleClick="MyNotifyIcon_TrayMouseDoubleClick" />
         <ContentPresenter x:Name="RootHost" />
+        <ContentPresenter x:Name="ModalHost" Panel.ZIndex="10" />
     </Grid>
 </Window>

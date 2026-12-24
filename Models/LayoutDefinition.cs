@@ -7,6 +7,7 @@ namespace Switcher.Models {
 		public List<int> LangIds { get; set; } = [];
 		public string BaseChars { get; set; } = "";
 		public string TargetChars { get; set; } = "";
+		public Dictionary<string, string>? KeyOverrides { get; set; }
 	}
 
 	public class LayoutContainer {

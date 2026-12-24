@@ -18,6 +18,7 @@ namespace Switcher {
 		General,
 		Hotkeys,
 		Wheel,
+		Keyboard,
 		Excluded,
 		Advanced
 	}
@@ -37,11 +38,25 @@ namespace Switcher {
 		private AppConfig _config = new();
 		private SettingsPage _page = SettingsPage.General;
 		private int _previewSliceIndex;
+		private long _deferredRebuildGeneration;
+		private ContentControl? _wheelPreviewHost;
+		private StackPanel? _languageRowsPanel;
+		private Dictionary<string, double>? _pendingLanguageRowY;
+		private string? _animatedLanguageName;
+
+		private string? _selectedEditorLayout;
+		private bool _editorShiftLayer;
+		private uint? _selectedEditorScanCode;
+
 		private List<RunningAppInfo> _runningApps = [];
+		private bool _isCheckingUpdates;
+		private UpdateCheckResult? _lastUpdateCheck;
 
 		private TextBlock? _sidebarStatusText;
 		private Ellipse? _sidebarStatusDot;
+		private StackPanel? _sidebarStatusRow;
 		private string _statusText = "Idling...";
+		private string? _statusTooltip;
 		private BadgeTone _statusTone = BadgeTone.Accent;
 
 		private string? _inlineNoticeText;
@@ -58,6 +73,7 @@ namespace Switcher {
 		private bool _isHotkeySessionActive;
 		private string? _pendingDefaultLayout;
 		private int _pendingNavSteps;
+		private bool _pendingClipboardToggle;
 		private CancellationTokenSource? _wheelDelayCts;
 
 		public MainWindow() {
@@ -66,6 +82,12 @@ namespace Switcher {
 
 			Closing += Window_Closing;
 			Deactivated += Window_Deactivated;
+			PreviewKeyDown += (_, e) => {
+				if (e.Key == Key.Escape && ModalHost.Content != null) {
+					CloseModal();
+					e.Handled = true;
+				}
+			};
 			SystemEvents.PowerModeChanged += OnPowerModeChanged;
 			SystemEvents.SessionSwitch += OnSessionSwitch;
 			SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
@@ -75,6 +97,7 @@ namespace Switcher {
 			InitializeTrayIcon();
 
 			_config = ConfigService.Load(out string? configWarning);
+			_config.PortableMode = ConfigService.IsPortableMode;
 			ApplyAppearanceAndLocale();
 
 			_layoutConverter = new LayoutConverterService(_config.UseDynamicSystemLayouts);
@@ -90,6 +113,7 @@ namespace Switcher {
 			_keyboardHook.SingleKeyCaptured += HandleSingleKeyCaptured;
 			_keyboardHook.SingleKeyCleared += HandleSingleKeyCleared;
 			_keyboardHook.NavigationHotkeyPressed += HandleNavigationHotkeyPressed;
+			_keyboardHook.BufferModeTogglePressed += HandleBufferModeTogglePressed;
 			_keyboardHook.HotkeyHeldDown += HandleHotkeyHeldDown;
 			_keyboardHook.HotkeyReleased += HandleHotkeyReleased;
 			_keyboardHook.HotkeyCanceled += HandleHotkeyCanceled;
@@ -97,17 +121,23 @@ namespace Switcher {
 			_keyboardHook.SetConfig(_config);
 
 			_radialMenu = new RadialMenuWindow();
-			_radialMenu.LayoutSelected += targetLayout => {
+			_radialMenu.LayoutSelected += (targetLayout, clipboardMode) => {
 				CancelPendingHotkeySession();
-				_ = ExecuteSwitchAsync(targetLayout);
+				if (clipboardMode)
+					_ = ExecuteClipboardSwitchAsync(targetLayout);
+				else
+					_ = ExecuteSwitchAsync(targetLayout);
 			};
 			_radialMenu.Canceled += () => {
 				CancelPendingHotkeySession();
 				_keyboardHook.ClearPressedKeys();
 			};
 
-			_config.StartWithWindows = StartupService.IsEnabled();
-			_statusText = T("Idling", "Ожидание");
+			bool elevatedAutostart = StartupService.IsElevatedEnabled();
+			_config.StartElevated = elevatedAutostart;
+			_config.StartWithWindows = elevatedAutostart || StartupService.IsEnabled();
+			_statusText = T("Ready", "Ожидание");
+			_statusTooltip = T("Select text and hold your hotkey", "Выделите текст и зажмите хоткей");
 			_statusTone = BadgeTone.Success;
 
 			RebuildTrayContextMenu();
@@ -132,10 +162,17 @@ namespace Switcher {
 		private void ApplyAppearanceAndLocale() {
 			Loc.Apply(_config.Language);
 			Theme.Apply(_config.Theme);
+			Theme.ApplyWheelColors(
+				_config.WheelAccentColor,
+				_config.WheelBackgroundColor,
+				_config.WheelSliceColor,
+				_config.WheelTextColor
+			);
 			Background = Theme.Page;
 			Foreground = Theme.Text;
 			FontFamily = Theme.UiFont;
 			Title = T("Switcher — Settings", "Switcher — Настройки");
+			_scroll.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = CreateThinScrollBarStyle();
 			Theme.ApplyTitleBar(this);
 		}
 
@@ -191,6 +228,18 @@ namespace Switcher {
 			};
 
 			menu.Items.Add(CreateTrayMenuItem(T("Settings", "Настройки"), (_, _) => ShowAndActivate()));
+
+			if (_layoutConverter != null) {
+				var clipMenu = CreateTraySubmenu(T("Convert clipboard", "Буфер обмена"));
+				foreach (string layout in _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop)) {
+					string target = layout;
+					string label = $"{_layoutConverter.GetDisplayCode(layout)} — {Loc.FormatLayoutName(layout)}";
+					clipMenu.Items.Add(CreateTrayMenuItem(label, (_, _) => _ = ExecuteClipboardSwitchAsync(target)));
+				}
+				if (clipMenu.Items.Count > 0)
+					menu.Items.Add(clipMenu);
+			}
+
 			menu.Items.Add(CreateTrayMenuItem(paused ? T("Resume", "Возобновить") : T("Pause", "Пауза"), (_, _) => TogglePause()));
 			menu.Items.Add(CreateTraySeparator());
 			menu.Items.Add(CreateTrayMenuItem(T("Exit", "Выход"), (_, _) => ExitApp()));
@@ -212,6 +261,64 @@ namespace Switcher {
 			border.AppendChild(stack);
 			template.VisualTree = border;
 			return template;
+		}
+
+		private static MenuItem CreateTraySubmenu(string header) {
+			var template = new ControlTemplate(typeof(MenuItem));
+			var root = new FrameworkElementFactory(typeof(Grid));
+			var border = new FrameworkElementFactory(typeof(Border), "itemBorder");
+			border.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+			border.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+			border.SetValue(Border.PaddingProperty, new Thickness(12, 6, 10, 6));
+
+			var dock = new FrameworkElementFactory(typeof(DockPanel));
+			var arrow = new FrameworkElementFactory(typeof(TextBlock));
+			arrow.SetValue(TextBlock.TextProperty, "›");
+			arrow.SetValue(TextBlock.ForegroundProperty, Theme.Muted);
+			arrow.SetValue(FrameworkElement.MarginProperty, new Thickness(12, 0, 0, 0));
+			arrow.SetValue(DockPanel.DockProperty, Dock.Right);
+			dock.AppendChild(arrow);
+
+			var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+			presenter.SetValue(ContentPresenter.ContentSourceProperty, "Header");
+			presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+			dock.AppendChild(presenter);
+			border.AppendChild(dock);
+			root.AppendChild(border);
+
+			var popup = new FrameworkElementFactory(typeof(System.Windows.Controls.Primitives.Popup), "PART_Popup");
+			popup.SetValue(System.Windows.Controls.Primitives.Popup.AllowsTransparencyProperty, true);
+			popup.SetValue(System.Windows.Controls.Primitives.Popup.PlacementProperty, System.Windows.Controls.Primitives.PlacementMode.Right);
+			popup.SetBinding(System.Windows.Controls.Primitives.Popup.IsOpenProperty, new System.Windows.Data.Binding("IsSubmenuOpen") {
+				RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+			});
+
+			var popBorder = new FrameworkElementFactory(typeof(Border));
+			popBorder.SetValue(Border.BackgroundProperty, Theme.Card);
+			popBorder.SetValue(Border.BorderBrushProperty, Theme.CardBorder);
+			popBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+			popBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+			popBorder.SetValue(Border.PaddingProperty, new Thickness(4));
+
+			var itemsHost = new FrameworkElementFactory(typeof(StackPanel));
+			itemsHost.SetValue(Panel.IsItemsHostProperty, true);
+			popBorder.AppendChild(itemsHost);
+			popup.AppendChild(popBorder);
+			root.AppendChild(popup);
+			template.VisualTree = root;
+
+			var hoverTrigger = new Trigger { Property = MenuItem.IsHighlightedProperty, Value = true };
+			hoverTrigger.Setters.Add(new Setter(Border.BackgroundProperty, Theme.Hover, "itemBorder"));
+			template.Triggers.Add(hoverTrigger);
+
+			return new MenuItem {
+				Header = header,
+				Foreground = Theme.Text,
+				FontFamily = Theme.UiFont,
+				FontSize = 13,
+				Cursor = Cursors.Hand,
+				Template = template
+			};
 		}
 
 		private static MenuItem CreateTrayMenuItem(string header, RoutedEventHandler onClick) {
@@ -263,10 +370,13 @@ namespace Switcher {
 
 			CancelActiveCapture();
 			_inlineNoticeText = null;
+			CloseModal();
 			_page = page;
 
-			if (page == SettingsPage.Wheel && _layoutConverter?.ReloadIfSystemLayoutsChanged() == true)
+			if (page is SettingsPage.Wheel or SettingsPage.Keyboard &&
+				_layoutConverter?.ReloadIfSystemLayoutsChanged() == true) {
 				_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
+			}
 
 			if (page == SettingsPage.Excluded)
 				_runningApps = EnumerateOpenWindowApps();
@@ -275,8 +385,90 @@ namespace Switcher {
 			_scroll.ScrollToTop();
 		}
 
+		private void CloseModal() {
+			if (ModalHost.Content == null)
+				return;
+
+			ModalHost.Content = null;
+			SaveConfigWithNotice();
+			RebuildUi();
+		}
+
+		private void OpenColorPickerModal(
+			string title,
+			string? configuredHex,
+			Color effectiveColor,
+			Action<string?> setter
+		) {
+			ModalHost.Content = ColorPickerControl.BuildModalOverlay(
+				title,
+				effectiveColor,
+				configuredHex != null,
+				BuildMiniWheelPreview,
+				hex => {
+					setter(hex);
+					Theme.ApplyWheelColors(
+						_config.WheelAccentColor,
+						_config.WheelBackgroundColor,
+						_config.WheelSliceColor,
+						_config.WheelTextColor
+					);
+					RefreshWheelPreview();
+				},
+				CloseModal
+			);
+		}
+
+		private FrameworkElement BuildMiniWheelPreview() {
+			if (_layoutConverter == null)
+				return new Grid();
+
+			var (active, _) = PartitionLayouts(_config.LayoutLoop, _layoutConverter.AvailableLayouts);
+			var items = active
+				.Select(name => new RadialMenuItem(name, _layoutConverter.GetDisplayCode(name), Loc.FormatLayoutName(name)))
+				.ToList();
+			string? sourceCode = items.Count >= 2 ? items[^1].DisplayCode : null;
+
+			return new Viewbox {
+				Stretch = Stretch.Uniform,
+				Child = RadialMenuWindow.CreatePreview(items, _previewSliceIndex, sourceCode, 150)
+			};
+		}
+
+		private void ScheduleDeferredRebuild(int delayMs = 260, bool captureLanguageRows = false) {
+			long gen = ++_deferredRebuildGeneration;
+			SettingsPage targetPage = _page;
+			_ = Dispatcher.InvokeAsync(async () => {
+				await Task.Delay(delayMs);
+				if (gen == _deferredRebuildGeneration && _page == targetPage && IsVisible && ModalHost.Content == null) {
+					if (captureLanguageRows)
+						CaptureLanguageRowPositions();
+					RebuildUi();
+				}
+			});
+		}
+
+		private void CaptureLanguageRowPositions() {
+			if (_languageRowsPanel == null || !_languageRowsPanel.IsLoaded)
+				return;
+
+			var positions = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+			foreach (UIElement child in _languageRowsPanel.Children) {
+				if (child is FrameworkElement fe && fe.Tag is string name) {
+					Point pt = fe.TranslatePoint(new Point(0, 0), _languageRowsPanel);
+					positions[name] = pt.Y;
+				}
+			}
+
+			if (positions.Count > 0)
+				_pendingLanguageRowY = positions;
+		}
+
 		private void RebuildUi() {
+			_deferredRebuildGeneration++;
 			double offset = _scroll.VerticalOffset;
+			_wheelPreviewHost = null;
+			_languageRowsPanel = null;
 
 			var grid = new Grid();
 			grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(224) });
@@ -286,7 +478,7 @@ namespace Switcher {
 
 			var pagePanel = new StackPanel {
 				Margin = new Thickness(32, 28, 32, 32),
-				MaxWidth = _page == SettingsPage.Wheel ? 920 : 680,
+				MaxWidth = _page is SettingsPage.Wheel or SettingsPage.Keyboard ? 940 : 680,
 				HorizontalAlignment = HorizontalAlignment.Stretch
 			};
 
@@ -299,6 +491,9 @@ namespace Switcher {
 					break;
 				case SettingsPage.Wheel:
 					BuildWheelPage(pagePanel);
+					break;
+				case SettingsPage.Keyboard:
+					BuildKeyboardPage(pagePanel);
 					break;
 				case SettingsPage.Excluded:
 					BuildExcludedPage(pagePanel);
@@ -342,7 +537,11 @@ namespace Switcher {
 			dock.Children.Add(brand);
 
 			var footer = new StackPanel { Margin = new Thickness(6, 12, 6, 0) };
-			var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+			_sidebarStatusRow = new StackPanel {
+				Orientation = Orientation.Horizontal,
+				VerticalAlignment = VerticalAlignment.Center,
+				ToolTip = _statusTooltip
+			};
 			_sidebarStatusDot = new Ellipse {
 				Width = 7,
 				Height = 7,
@@ -351,9 +550,9 @@ namespace Switcher {
 				Margin = new Thickness(0, 1, 8, 0)
 			};
 			_sidebarStatusText = Text(_statusText, 12, FontWeights.Medium, Theme.Secondary, wrap: false);
-			statusRow.Children.Add(_sidebarStatusDot);
-			statusRow.Children.Add(_sidebarStatusText);
-			footer.Children.Add(statusRow);
+			_sidebarStatusRow.Children.Add(_sidebarStatusDot);
+			_sidebarStatusRow.Children.Add(_sidebarStatusText);
+			footer.Children.Add(_sidebarStatusRow);
 
 			var ver = Text(_versionText, 11.5, brush: Theme.Muted, wrap: false);
 			ver.FontFamily = Theme.MonoFont;
@@ -414,6 +613,7 @@ namespace Switcher {
 			SettingsPage.General => T("General", "Основные"),
 			SettingsPage.Hotkeys => T("Hotkeys", "Клавиши"),
 			SettingsPage.Wheel => T("Wheel & languages", "Колесо и языки"),
+			SettingsPage.Keyboard => T("Keyboard layouts", "Клавиатура"),
 			SettingsPage.Excluded => T("Excluded apps", "Исключения"),
 			_ => T("Advanced", "Дополнительно")
 		};
@@ -422,6 +622,7 @@ namespace Switcher {
 			SettingsPage.General => "\uE713",
 			SettingsPage.Hotkeys => "\uE765",
 			SettingsPage.Wheel => "\uE8EE",
+			SettingsPage.Keyboard => "\uE92E",
 			SettingsPage.Excluded => "\uE711",
 			_ => "\uE90F"
 		};
@@ -434,13 +635,16 @@ namespace Switcher {
 			_ => Theme.Muted
 		};
 
-		private void SetStatus(string text, BadgeTone tone) {
+		private void SetStatus(string text, BadgeTone tone, string? tooltip = null) {
 			_statusText = text;
 			_statusTone = tone;
+			_statusTooltip = tooltip;
 			if (_sidebarStatusText != null)
 				_sidebarStatusText.Text = text;
 			if (_sidebarStatusDot != null)
 				_sidebarStatusDot.Fill = StatusBrush(tone);
+			if (_sidebarStatusRow != null)
+				_sidebarStatusRow.ToolTip = tooltip;
 		}
 
 		private void ShowInlineNotice(string message, BadgeTone tone) {
@@ -448,6 +652,15 @@ namespace Switcher {
 			_inlineNoticeTone = tone;
 			if (IsVisible)
 				RebuildUi();
+		}
+
+		private static Version GetCurrentVersion() {
+			var asm = Assembly.GetExecutingAssembly();
+			string? info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+			if (UpdateService.TryParseSemVer(info, out Version? parsed) && parsed != null)
+				return parsed;
+
+			return asm.GetName().Version ?? new Version(1, 0, 0);
 		}
 
 		private static string GetVersionString() {
@@ -465,6 +678,11 @@ namespace Switcher {
 			return assemblyVersion != null
 				? $"v{assemblyVersion.Major}.{assemblyVersion.Minor}.{assemblyVersion.Build}"
 				: "v1.0.0";
+		}
+
+		internal void PrepareForExit() {
+			_isExiting = true;
+			Cleanup();
 		}
 
 		private void Window_Closing(object? sender, CancelEventArgs e) {
@@ -785,11 +1003,26 @@ namespace Switcher {
 			});
 		}
 
+		private void HandleBufferModeTogglePressed() {
+			Dispatcher.InvokeAsync(() => {
+				if (_radialMenu?.IsMenuOpen == true) {
+					_radialMenu.ToggleClipboardMode();
+				} else if (_isHotkeySessionActive) {
+					_pendingClipboardToggle = !_pendingClipboardToggle;
+					try {
+						_wheelDelayCts?.Cancel();
+					} catch (ObjectDisposedException) {
+					}
+				}
+			});
+		}
+
 		private void CancelPendingHotkeySession() {
 			_menuShowGeneration++;
 			_isHotkeySessionActive = false;
 			_pendingDefaultLayout = null;
 			_pendingNavSteps = 0;
+			_pendingClipboardToggle = false;
 
 			if (_wheelDelayCts != null) {
 				try {
@@ -812,8 +1045,10 @@ namespace Switcher {
 			if (_config.Theme == "system")
 				Theme.Apply(_config.Theme);
 
-			if (_layoutConverter.ReloadIfSystemLayoutsChanged())
+			if (_layoutConverter.ReloadIfSystemLayoutsChanged()) {
 				_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
+				RebuildTrayContextMenu();
+			}
 
 			var sanitizedLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
 			if (sanitizedLoop.Count == 0)
@@ -858,11 +1093,26 @@ namespace Switcher {
 			if (found)
 				anchor = (cx, cy);
 
-			_radialMenu.ShowMenu(menuItems, anchor, currentDisplayCode);
+			int? bufferVk = _keyboardHook?.GetBufferToggleVirtualKey();
+			string? bufferHint = bufferVk.HasValue ? KeyboardHookService.FormatVirtualKey(bufferVk.Value) : null;
+
+			_radialMenu.ShowMenu(
+				menuItems,
+				anchor,
+				currentDisplayCode,
+				_config.WheelSizePercent,
+				_config.WheelAnimations,
+				bufferHint
+			);
+
 			int queuedSteps = _pendingNavSteps;
+			bool toggleClip = _pendingClipboardToggle;
 			_pendingNavSteps = 0;
+			_pendingClipboardToggle = false;
 			for (int i = 0; i < queuedSteps; i++)
 				_radialMenu.NextItem();
+			if (toggleClip)
+				_radialMenu.ToggleClipboardMode();
 		}
 
 		internal static List<string> BuildOrderedLayouts(List<string> sanitizedLoop, string? currentLayoutName) {
@@ -892,19 +1142,29 @@ namespace Switcher {
 			Dispatcher.InvokeAsync(() => {
 				bool wasActive = _isHotkeySessionActive;
 				string? pendingDefault = _pendingDefaultLayout;
+				bool pendingClipboard = _pendingClipboardToggle;
 				CancelPendingHotkeySession();
 
 				if (_radialMenu != null && _radialMenu.IsMenuOpen) {
 					string? targetLayout = _radialMenu.SelectedLayoutName;
+					bool clipboardMode = _radialMenu.IsClipboardMode;
 					_radialMenu.HideMenu();
 
-					if (!string.IsNullOrEmpty(targetLayout))
-						_ = ExecuteSwitchAsync(targetLayout);
+					if (!string.IsNullOrEmpty(targetLayout)) {
+						if (clipboardMode)
+							_ = ExecuteClipboardSwitchAsync(targetLayout);
+						else
+							_ = ExecuteSwitchAsync(targetLayout);
+					}
 					return;
 				}
 
-				if (wasActive && !string.IsNullOrEmpty(pendingDefault))
-					_ = ExecuteSwitchAsync(pendingDefault);
+				if (wasActive && !string.IsNullOrEmpty(pendingDefault)) {
+					if (pendingClipboard)
+						_ = ExecuteClipboardSwitchAsync(pendingDefault);
+					else
+						_ = ExecuteSwitchAsync(pendingDefault);
+				}
 			});
 		}
 
@@ -931,6 +1191,29 @@ namespace Switcher {
 			}
 		}
 
+		private async Task ExecuteClipboardSwitchAsync(string targetLayout) {
+			if (_textSwitchService == null)
+				return;
+
+			try {
+				_radialMenu?.HideMenu();
+				_keyboardHook?.ClearPressedKeys();
+
+				var outcome = await _textSwitchService.SwitchClipboardTextAsync(targetLayout, _config.LayoutLoop);
+				if (outcome == SwitchOutcome.Switched) {
+					SetStatus(T("Clipboard converted", "Буфер конвертирован"), BadgeTone.Success);
+					string code = _layoutConverter?.GetDisplayCode(targetLayout) ?? targetLayout;
+					MyNotifyIcon.ShowNotification("Switcher", T($"Clipboard converted to {code}.", $"Буфер обмена переведён в {code}."));
+				} else if (outcome == SwitchOutcome.NoSelection) {
+					SetStatus(T("Clipboard is empty", "Буфер пуст"), BadgeTone.Warning);
+				} else {
+					UpdateStatusForOutcome(outcome);
+				}
+			} catch (Exception ex) {
+				LogService.Error("Unhandled error in ExecuteClipboardSwitchAsync", ex);
+			}
+		}
+
 		private void UpdateStatusForOutcome(SwitchOutcome outcome) {
 			if (_isCapturingMain || _isCapturingNav || _keyboardHook?.IsPaused == true)
 				return;
@@ -941,7 +1224,7 @@ namespace Switcher {
 				SwitchOutcome.NoSelection or SwitchOutcome.CopyTimeout or SwitchOutcome.ClipboardBusy or SwitchOutcome.ModifiersTimeout => BadgeTone.Warning,
 				_ => BadgeTone.Neutral
 			};
-			SetStatus(GetStatusTextForOutcome(outcome), tone);
+			SetStatus(GetLocalizedStatusForOutcome(outcome), tone, GetLocalizedStatusTooltipForOutcome(outcome));
 
 			if (outcome == SwitchOutcome.ElevatedWindow && !_elevatedNoticeShown) {
 				_elevatedNoticeShown = true;
@@ -953,6 +1236,36 @@ namespace Switcher {
 					)
 				);
 			}
+		}
+
+		internal static string GetLocalizedStatusForOutcome(SwitchOutcome outcome) {
+			return outcome switch {
+				SwitchOutcome.Switched => T("Switched", "Текст заменён"),
+				SwitchOutcome.NoSelection => T("No text selected", "Текст не выделен"),
+				SwitchOutcome.CopyTimeout => T("Nothing copied", "Ничего не скопировано"),
+				SwitchOutcome.NoChange => T("Already in target layout", "Уже в нужной раскладке"),
+				SwitchOutcome.ExcludedProcess => T("App excluded", "Окно в исключениях"),
+				SwitchOutcome.ElevatedWindow => T("Admin rights required", "Нужны права админа"),
+				SwitchOutcome.ModifiersTimeout => T("Keys still held", "Клавиши не отпущены"),
+				SwitchOutcome.ClipboardBusy => T("Clipboard busy", "Буфер обмена занят"),
+				SwitchOutcome.Failed => T("Switch failed", "Ошибка замены"),
+				_ => T("Ready", "Ожидание")
+			};
+		}
+
+		internal static string GetLocalizedStatusTooltipForOutcome(SwitchOutcome outcome) {
+			return outcome switch {
+				SwitchOutcome.Switched => T("Selected text converted successfully.", "Выделенный текст успешно переведён."),
+				SwitchOutcome.NoSelection => T("Select text first, or switch to Clipboard mode.", "Сначала выделите текст или используйте режим «Буфер»."),
+				SwitchOutcome.CopyTimeout => T("No text was selected, or the active app did not respond to Ctrl+C within the timeout.", "Текст не выделен, либо активное окно не ответило на Ctrl+C за отведённый таймаут."),
+				SwitchOutcome.NoChange => T("Selected text already matches the target layout.", "В тексте нет символов для конвертации в выбранный язык."),
+				SwitchOutcome.ExcludedProcess => T("Active window belongs to an excluded process.", "Активное окно находится в списке исключений."),
+				SwitchOutcome.ElevatedWindow => T("Target window runs as Administrator. Restart Switcher as Administrator to convert text there.", "Целевое окно запущено от администратора. Перезапустите Switcher от администратора."),
+				SwitchOutcome.ModifiersTimeout => T("Release Ctrl/Shift/Alt so Switcher can paste the converted text.", "Отпустите Ctrl/Shift/Alt, чтобы Switcher смог выполнить замену."),
+				SwitchOutcome.ClipboardBusy => T("Another app is locking the clipboard.", "Другая программа заблокировала доступ к буферу обмена."),
+				SwitchOutcome.Failed => T("Unexpected error during switch. Check log.txt for details.", "Непредвиденная ошибка. Подробности записаны в log.txt."),
+				_ => T("Select text and hold your hotkey.", "Выделите текст и зажмите хоткей.")
+			};
 		}
 
 		internal static string GetStatusTextForOutcome(SwitchOutcome outcome) {
@@ -970,7 +1283,7 @@ namespace Switcher {
 			};
 		}
 
-		private void TogglePause() {
+		private void TogglePause(bool deferRebuild = false) {
 			if (_keyboardHook == null)
 				return;
 
@@ -979,15 +1292,18 @@ namespace Switcher {
 			RebuildTrayContextMenu();
 
 			if (!_isCapturingMain && !_isCapturingNav)
-				SetStatus(paused ? T("Paused", "На паузе") : T("Idling", "Ожидание"), paused ? BadgeTone.Warning : BadgeTone.Success);
+				SetStatus(paused ? T("Paused", "На паузе") : T("Ready", "Ожидание"), paused ? BadgeTone.Warning : BadgeTone.Success);
 
-			if (IsVisible)
-				RebuildUi();
+			if (IsVisible) {
+				if (deferRebuild)
+					ScheduleDeferredRebuild(260);
+				else
+					RebuildUi();
+			}
 		}
 
 		private void ExitApp() {
-			_isExiting = true;
-			Cleanup();
+			PrepareForExit();
 			Application.Current.Shutdown();
 		}
 
@@ -1000,8 +1316,10 @@ namespace Switcher {
 
 		public void ShowAndActivate() {
 			ApplyAppearanceAndLocale();
-			if (_page == SettingsPage.Wheel && _layoutConverter?.ReloadIfSystemLayoutsChanged() == true)
+			if (_page is SettingsPage.Wheel or SettingsPage.Keyboard &&
+				_layoutConverter?.ReloadIfSystemLayoutsChanged() == true) {
 				_config.LayoutLoop = _layoutConverter.SanitizeLayoutLoop(_config.LayoutLoop);
+			}
 			if (_page == SettingsPage.Excluded)
 				_runningApps = EnumerateOpenWindowApps();
 

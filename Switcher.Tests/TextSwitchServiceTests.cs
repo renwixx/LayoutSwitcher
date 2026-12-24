@@ -707,6 +707,48 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
+		public async Task SwitchClipboardTextAsync_ClipboardContainsWrongLayout_ConvertsInPlaceWithoutCtrlCOrCtrlV() {
+			// Given
+			var (service, platform) = CreateService();
+			platform.SetClipboardText("ghbdtn");
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchClipboardTextAsync("russian", ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
+			Assert.Equal("привет", platform.LastWrittenClipboardText);
+			Assert.Equal(0, platform.CtrlCCount);
+			Assert.Equal(0, platform.CtrlVCount);
+			Assert.Empty(platform.PostedLangRequests);
+		}
+
+		[Fact]
+		public async Task SwitchClipboardTextAsync_EmptyClipboard_ReturnsNoSelection() {
+			// Given
+			var (service, _) = CreateService();
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchClipboardTextAsync("russian", ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.NoSelection, actualOutcome);
+		}
+
+		[Fact]
+		public async Task SwitchClipboardTextAsync_AlreadyInTargetLayout_ReturnsNoChange() {
+			// Given
+			var (service, platform) = CreateService();
+			platform.SetClipboardText("привет");
+
+			// When
+			SwitchOutcome actualOutcome = await service.SwitchClipboardTextAsync("russian", ["english", "russian"]);
+
+			// Then
+			Assert.Equal(SwitchOutcome.NoChange, actualOutcome);
+		}
+
+		[Fact]
 		public async Task TryGetCaretScreenPositionAsync_DelegatesToPlatformAndReturnsCoordinates() {
 			// Given
 			var (service, platform) = CreateService();

@@ -1606,6 +1606,43 @@ namespace Switcher.Tests {
 			Assert.True(converter.IsSystemLayout("french"));
 		}
 
+		[Fact]
+		public void SaveLayoutCustomization_DisplayCodeAndKeyOverrideOverDynamicHkl_PersistsAppliesAndResets() {
+			// Given
+			using var temp = new TempDirectoryScope();
+			string yamlPath = temp.GetPath("layouts.yaml");
+			IntPtr enHkl = new(0x04090409);
+			IntPtr ruHkl = new(0x04190419);
+			var provider = new FakeSystemLayoutProvider()
+				.AddLayout(enHkl, FakeSystemLayoutProvider.CreateAsciiIdentityMap())
+				.AddLayout(ruHkl, FakeSystemLayoutProvider.CreateAsciiIdentityMap(('q', 'й'), ('w', 'ц')));
+
+			var converter = new LayoutConverterService(true, yamlPath, yamlPath, yamlPath, provider);
+
+			// When: customize Russian display code and remap 'q' -> 'Ж'
+			bool actualSaved = converter.SaveLayoutCustomization("russian", "рф", new Dictionary<char, char> { ['q'] = 'Ж' });
+			string actualConverted = converter.ConvertToTarget("qw", "russian", out _, ["english", "russian"], "english");
+
+			// Reload from disk to confirm YAML persistence over HKL
+			var reloaded = new LayoutConverterService(true, yamlPath, yamlPath, yamlPath, provider);
+			string actualReloadedCode = reloaded.GetDisplayCode("russian");
+			string actualReloadedConverted = reloaded.ConvertToTarget("qw", "russian", out _, ["english", "russian"], "english");
+
+			// Reset customization
+			bool actualReset = reloaded.ResetLayoutCustomization("russian");
+			string actualAfterReset = reloaded.ConvertToTarget("qw", "russian", out _, ["english", "russian"], "english");
+
+			// Then
+			Assert.True(actualSaved);
+			Assert.Equal("РФ", converter.GetDisplayCode("russian"));
+			Assert.Equal("Жц", actualConverted);
+			Assert.Equal("РФ", actualReloadedCode);
+			Assert.Equal("Жц", actualReloadedConverted);
+			Assert.True(actualReset);
+			Assert.Equal("RU", reloaded.GetDisplayCode("russian"));
+			Assert.Equal("йц", actualAfterReset);
+		}
+
 		#endregion
 	}
 }

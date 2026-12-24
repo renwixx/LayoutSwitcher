@@ -80,6 +80,40 @@ namespace Switcher.Services {
 		public Task<(bool Found, int X, int Y)> TryGetCaretScreenPositionAsync() =>
 			_platform.TryGetCaretScreenPositionAsync();
 
+		public async Task<SwitchOutcome> SwitchClipboardTextAsync(
+			string targetLayoutName,
+			IEnumerable<string>? activeLayouts = null
+		) {
+			if (!await _switchLock.WaitAsync(0))
+				return SwitchOutcome.Busy;
+
+			try {
+				string text = await GetClipboardTextWithRetryAsync();
+				if (string.IsNullOrEmpty(text))
+					return SwitchOutcome.NoSelection;
+
+				string converted = _layoutConverter.ConvertToTarget(
+					text,
+					targetLayoutName,
+					out _,
+					out _,
+					activeLayouts,
+					currentLayoutName: null
+				);
+
+				if (converted == text)
+					return SwitchOutcome.NoChange;
+
+				await SetClipboardTextWithRetryAsync(converted);
+				return SwitchOutcome.Switched;
+			} catch (Exception ex) {
+				LogService.Error("Error during clipboard text switch", ex);
+				return SwitchOutcome.Failed;
+			} finally {
+				_switchLock.Release();
+			}
+		}
+
 		public async Task<SwitchOutcome> SwitchToSpecificLayoutAsync(
 			string targetLayoutName,
 			bool changeLanguage,

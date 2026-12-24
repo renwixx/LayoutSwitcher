@@ -240,7 +240,7 @@ jobs:
         shell: pwsh
         run: dotnet test Switcher.slnx -c Release
 
-      - name: Publish release archives
+      - name: Publish release archives and installer
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
@@ -268,13 +268,36 @@ jobs:
             -p:Version=$version `
             -o publish/framework-dependent
 
-          $standaloneZip = "dist/Switcher-$version-win-x64-standalone.zip"
+          # Portable archives include the 'portable' marker so config/layouts/logs stay next to Switcher.exe.
+          New-Item -ItemType Directory -Force -Path publish/portable | Out-Null
+          Copy-Item -Path publish/standalone/* -Destination publish/portable -Force
+          New-Item -ItemType File -Force -Path publish/portable/portable | Out-Null
+          New-Item -ItemType File -Force -Path publish/framework-dependent/portable | Out-Null
+
+          $portableZip = "dist/Switcher-$version-win-x64-portable.zip"
           $fxZip = "dist/Switcher-$version-win-x64-framework-dependent.zip"
 
-          Compress-Archive -Path publish/standalone/* -DestinationPath $standaloneZip -Force
+          Compress-Archive -Path publish/portable/* -DestinationPath $portableZip -Force
           Compress-Archive -Path publish/framework-dependent/* -DestinationPath $fxZip -Force
 
-          Get-ChildItem dist/*.zip | ForEach-Object {
+          # Build Windows installer (Inno Setup) from the standalone build without the portable marker.
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+
+          & $iscc `
+            "/DMyAppVersion=$version" `
+            "/DSourceDir=$(Resolve-Path publish/standalone)" `
+            "/DOutputDir=$(Resolve-Path dist)" `
+            "installer/Switcher.iss"
+
+          Get-ChildItem dist/* | Where-Object { $_.Extension -in @('.zip', '.exe') } | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
           } | Set-Content -Path dist/checksums.txt -Encoding ascii
@@ -291,7 +314,8 @@ jobs:
           $version = $env:RELEASE_VERSION
           $ghArgs = @(
             'release', 'create', $version,
-            "dist/Switcher-$version-win-x64-standalone.zip",
+            "dist/Switcher-$version-Setup-win-x64.exe",
+            "dist/Switcher-$version-win-x64-portable.zip",
             "dist/Switcher-$version-win-x64-framework-dependent.zip",
             'dist/checksums.txt',
             '--target', $env:GITHUB_SHA,

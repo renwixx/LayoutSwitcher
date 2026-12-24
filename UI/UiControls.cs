@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
@@ -176,45 +178,90 @@ namespace Switcher.UI {
 		}
 
 		public static FrameworkElement Toggle(bool value, Action<bool> changed, bool enabled = true) {
+			const double trackW = 44;
+			const double trackH = 24;
+			const double knobSize = 18;
+			const double offX = 2.0;
+			const double onX = 21.0;
+			const double offScale = 0.72;
+			const double onScale = 1.0;
+
+			Color accent = Theme.AccentColor;
+			Color offTrackColor = Theme.IsDark ? Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x10, 0x0F, 0x17, 0x2A);
+			Color offBorderColor = Theme.IsDark ? Color.FromRgb(0x71, 0x71, 0x7A) : Color.FromRgb(0x94, 0xA3, 0xB8);
+			Color offKnobColor = Theme.IsDark ? Color.FromRgb(0xA1, 0xA1, 0xAA) : Color.FromRgb(0x64, 0x74, 0x8B);
+
+			var trackBrush = new SolidColorBrush(value ? accent : offTrackColor);
+			var borderBrush = new SolidColorBrush(value ? accent : offBorderColor);
+			var knobBrush = new SolidColorBrush(value ? Colors.White : offKnobColor);
+
+			var translate = new TranslateTransform(value ? onX : offX, 0);
+			var scale = new ScaleTransform(value ? onScale : offScale, value ? onScale : offScale, knobSize / 2, knobSize / 2);
+			var transformGroup = new TransformGroup();
+			transformGroup.Children.Add(scale);
+			transformGroup.Children.Add(translate);
+
 			var knob = new Ellipse {
-				Width = 12,
-				Height = 12,
-				HorizontalAlignment = HorizontalAlignment.Left
+				Width = knobSize,
+				Height = knobSize,
+				Fill = knobBrush,
+				HorizontalAlignment = HorizontalAlignment.Left,
+				VerticalAlignment = VerticalAlignment.Center,
+				RenderTransform = transformGroup
 			};
+
 			var track = new Border {
-				Width = 40,
-				Height = 20,
-				CornerRadius = new CornerRadius(10),
-				BorderThickness = new Thickness(1),
+				Width = trackW,
+				Height = trackH,
+				CornerRadius = new CornerRadius(trackH / 2),
+				BorderThickness = new Thickness(1.5),
+				Background = trackBrush,
+				BorderBrush = borderBrush,
 				Cursor = enabled ? Cursors.Hand : Cursors.Arrow,
 				Opacity = enabled ? 1.0 : 0.45,
 				Child = knob
 			};
-			var translate = new TranslateTransform();
-			knob.RenderTransform = translate;
+
 			bool on = value;
 
-			void Paint(bool animate) {
-				track.Background = on ? Theme.AccentGradient : Brushes.Transparent;
-				track.BorderBrush = on ? Brushes.Transparent : Theme.Muted;
-				knob.Fill = on ? Brushes.White : Theme.Secondary;
-				double x = on ? 23.0 : 3.0;
-				if (animate)
-					translate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(x, TimeSpan.FromMilliseconds(110)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-				else
-					translate.X = x;
+			// Material 3 emphasized-decelerate curve (~230ms), transform/color only (no layout passes).
+			void AnimateState() {
+				var duration = TimeSpan.FromMilliseconds(230);
+				var ease = new QuarticEase { EasingMode = EasingMode.EaseOut };
+
+				double targetX = on ? onX : offX;
+				double targetScale = on ? onScale : offScale;
+
+				translate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(targetX, duration) { EasingFunction = ease });
+				scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(targetScale, duration) { EasingFunction = ease });
+				scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(targetScale, duration) { EasingFunction = ease });
+				trackBrush.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(on ? accent : offTrackColor, duration) { EasingFunction = ease });
+				borderBrush.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(on ? accent : offBorderColor, duration) { EasingFunction = ease });
+				knobBrush.BeginAnimation(SolidColorBrush.ColorProperty, new ColorAnimation(on ? Colors.White : offKnobColor, duration) { EasingFunction = ease });
 			}
 
 			if (enabled) {
+				track.MouseLeftButtonDown += (_, e) => {
+					e.Handled = true;
+					double pressScale = on ? 1.08 : 0.84;
+					var pressDur = TimeSpan.FromMilliseconds(90);
+					scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(pressScale, pressDur));
+					scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(pressScale, pressDur));
+				};
+				track.MouseLeave += (_, _) => {
+					double restScale = on ? onScale : offScale;
+					var restDur = TimeSpan.FromMilliseconds(120);
+					scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(restScale, restDur));
+					scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(restScale, restDur));
+				};
 				track.MouseLeftButtonUp += (_, e) => {
 					e.Handled = true;
 					on = !on;
-					Paint(true);
+					AnimateState();
 					changed(on);
 				};
 			}
 
-			Paint(false);
 			return track;
 		}
 
@@ -485,6 +532,59 @@ namespace Switcher.UI {
 				}
 			};
 			return box;
+		}
+
+		public static Style CreateThinScrollBarStyle() {
+			string thumbRest = Theme.IsDark ? "#33FFFFFF" : "#280F172A";
+			string thumbHover = Theme.IsDark ? "#66FFFFFF" : "#550F172A";
+			string thumbDrag = Theme.IsDark ? "#88FFFFFF" : "#770F172A";
+
+			string xaml = $$"""
+				<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+				       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+				       TargetType="ScrollBar">
+				  <Setter Property="Width" Value="10"/>
+				  <Setter Property="MinWidth" Value="10"/>
+				  <Setter Property="Background" Value="Transparent"/>
+				  <Setter Property="Template">
+				    <Setter.Value>
+				      <ControlTemplate TargetType="ScrollBar">
+				        <Grid Background="Transparent">
+				          <Track x:Name="PART_Track" IsDirectionReversed="True">
+				            <Track.DecreaseRepeatButton>
+				              <RepeatButton Command="ScrollBar.PageUpCommand" Focusable="False" Opacity="0"/>
+				            </Track.DecreaseRepeatButton>
+				            <Track.IncreaseRepeatButton>
+				              <RepeatButton Command="ScrollBar.PageDownCommand" Focusable="False" Opacity="0"/>
+				            </Track.IncreaseRepeatButton>
+				            <Track.Thumb>
+				              <Thumb>
+				                <Thumb.Template>
+				                  <ControlTemplate TargetType="Thumb">
+				                    <Border x:Name="pill" Background="{{thumbRest}}" CornerRadius="3" Margin="3,2,3,2"/>
+				                    <ControlTemplate.Triggers>
+				                      <Trigger Property="IsMouseOver" Value="True">
+				                        <Setter TargetName="pill" Property="Background" Value="{{thumbHover}}"/>
+				                        <Setter TargetName="pill" Property="Margin" Value="2,2,2,2"/>
+				                      </Trigger>
+				                      <Trigger Property="IsDragging" Value="True">
+				                        <Setter TargetName="pill" Property="Background" Value="{{thumbDrag}}"/>
+				                        <Setter TargetName="pill" Property="Margin" Value="2,2,2,2"/>
+				                      </Trigger>
+				                    </ControlTemplate.Triggers>
+				                  </ControlTemplate>
+				                </Thumb.Template>
+				              </Thumb>
+				            </Track.Thumb>
+				          </Track>
+				        </Grid>
+				      </ControlTemplate>
+				    </Setter.Value>
+				  </Setter>
+				</Style>
+				""";
+
+			return (Style)XamlReader.Parse(xaml);
 		}
 
 		public static TextBox TextField(string text = "", int maxLength = 120) => new() {

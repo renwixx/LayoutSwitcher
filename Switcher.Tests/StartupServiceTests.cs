@@ -131,5 +131,71 @@ namespace Switcher.Tests {
 			// Then
 			Assert.False(actualSuccess);
 		}
+
+		private sealed class FakeTaskRunner : IStartupTaskRunner {
+			public Func<string, int> Handler { get; set; } = _ => 0;
+			public List<string> Invocations { get; } = [];
+
+			public int RunSchtasks(string arguments) {
+				Invocations.Add(arguments);
+				return Handler(arguments);
+			}
+		}
+
+		[Theory]
+		[InlineData(0, true)]
+		[InlineData(1, false)]
+		public void IsElevatedEnabled_TaskQueryExitCode_ReturnsExpectedState(int exitCode, bool expected) {
+			// Given
+			var runner = new FakeTaskRunner { Handler = _ => exitCode };
+
+			// When
+			bool actual = StartupService.IsElevatedEnabled(runner);
+
+			// Then
+			Assert.Equal(expected, actual);
+		}
+
+		[Fact]
+		public void SetElevatedEnabled_True_CreatesScheduledTaskAndRemovesStandardRunKey() {
+			// Given
+			var runner = new FakeTaskRunner { Handler = _ => 0 };
+			var registry = new FakeStartupRegistry();
+			registry.Seed("Switcher", "\"C:\\Apps\\Switcher.exe\"");
+
+			// When
+			bool actual = StartupService.SetElevatedEnabled(true, runner, registry, @"C:\Apps\Switcher.exe");
+
+			// Then
+			Assert.True(actual);
+			Assert.Single(runner.Invocations);
+			Assert.Contains("/Create", runner.Invocations[0]);
+			Assert.DoesNotContain("Switcher", registry.Values.Keys);
+		}
+
+		[Fact]
+		public void SetElevatedEnabled_False_DeletesScheduledTask() {
+			// Given
+			var runner = new FakeTaskRunner { Handler = _ => 0 };
+			var registry = new FakeStartupRegistry();
+
+			// When
+			bool actual = StartupService.SetElevatedEnabled(false, runner, registry, @"C:\Apps\Switcher.exe");
+
+			// Then
+			Assert.True(actual);
+			Assert.Contains("/Delete", runner.Invocations[0]);
+		}
+
+		[Fact]
+		public void BuildElevatedTaskXml_EscapesPathAndSetsHighestAvailableLogonTrigger() {
+			// When
+			string xml = StartupService.BuildElevatedTaskXml(@"C:\Program Files\A & B\Switcher.exe");
+
+			// Then
+			Assert.Contains("<RunLevel>HighestAvailable</RunLevel>", xml);
+			Assert.Contains("<LogonTrigger>", xml);
+			Assert.Contains(@"C:\Program Files\A &amp; B\Switcher.exe", xml);
+		}
 	}
 }

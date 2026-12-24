@@ -1,4 +1,5 @@
 using Switcher.Services;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -22,7 +23,16 @@ namespace Switcher {
 			AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
 			TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
+			bool waitRestart = e.Args.Any(a => string.Equals(a, "--wait-restart", StringComparison.OrdinalIgnoreCase));
 			_instanceMutex = new Mutex(true, MutexName, out bool isNewInstance);
+			if (!isNewInstance && waitRestart) {
+				try {
+					isNewInstance = _instanceMutex.WaitOne(TimeSpan.FromSeconds(4));
+				} catch (AbandonedMutexException) {
+					isNewInstance = true;
+				}
+			}
+
 			if (!isNewInstance) {
 				try {
 					using var evt = EventWaitHandle.OpenExisting(ActivateEventName);
@@ -63,6 +73,28 @@ namespace Switcher {
 		private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e) {
 			LogService.Error("Unobserved task exception", e.Exception);
 			e.SetObserved();
+		}
+
+		internal bool RestartAsAdministrator() {
+			string? exePath = Environment.ProcessPath;
+			if (string.IsNullOrWhiteSpace(exePath))
+				return false;
+
+			try {
+				Process.Start(new ProcessStartInfo(exePath, "--wait-restart") {
+					UseShellExecute = true,
+					Verb = "runas"
+				});
+			} catch (Exception ex) {
+				LogService.Warn($"Elevated restart canceled or failed: {ex.Message}");
+				return false;
+			}
+
+			if (MainWindow is MainWindow main)
+				main.PrepareForExit();
+
+			Shutdown();
+			return true;
 		}
 
 		protected override void OnExit(ExitEventArgs e) {

@@ -22,19 +22,16 @@ namespace Switcher.Services {
 		public Dictionary<char, char> BaseToLayout { get; set; } = [];
 		public Dictionary<char, char> LayoutToBase { get; set; } = [];
 		public HashSet<char> ExtraChars { get; set; } = [];
+		public Dictionary<char, char> KeyOverrides { get; set; } = [];
 
 		internal bool ContainsChar(char c) => LayoutToBase.ContainsKey(c) || ExtraChars.Contains(c);
 	}
 
 	public class LayoutConverterService {
 		private static string LocalLayoutsPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layouts.yaml");
-		private static string AppDataLayoutsPath => Path.Combine(
-			Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-			"Switcher",
-			"layouts.yaml"
-		);
+		private static string AppDataLayoutsPath => Path.Combine(ConfigService.DataDirectory, "layouts.yaml");
 
-		private static readonly (uint ScanCode, char Unshifted, char Shifted)[] StandardKeyMap = [
+		internal static readonly (uint ScanCode, char Unshifted, char Shifted)[] StandardKeyMap = [
 			(0x29, '`', '~'),
 			(0x02, '1', '!'),
 			(0x03, '2', '@'),
@@ -89,6 +86,7 @@ namespace Switcher.Services {
 
 		private readonly Dictionary<string, CompiledLayout> _compiledLayouts = new(StringComparer.OrdinalIgnoreCase);
 		private readonly List<string> _loadWarnings = [];
+		private List<LayoutDefinition> _loadedDefinitions = [];
 		private CompiledLayout _baseLayout = new();
 
 		private readonly ISystemLayoutProvider _systemLayoutProvider;
@@ -125,14 +123,84 @@ namespace Switcher.Services {
 		internal LayoutConverterService(List<LayoutDefinition> definitions, ISystemLayoutProvider? systemLayoutProvider = null) {
 			_systemLayoutProvider = systemLayoutProvider ?? Win32SystemLayoutProvider.Instance;
 			_staticDefinitions = definitions;
+			_loadedDefinitions = definitions;
 			_loadSystemLayouts = systemLayoutProvider != null;
 			Compile(definitions);
 			if (_loadSystemLayouts)
 				OverlayInstalledWindowsLayouts();
+			ApplyAllKeyOverrides(definitions);
 		}
 
 		public bool IsSystemLayout(string layoutName) =>
 			_compiledLayouts.TryGetValue(layoutName, out var layout) && layout.Hkls.Count > 0;
+
+		public (string DisplayCode, Dictionary<char, char> BaseToLayout, Dictionary<char, char> KeyOverrides, bool IsSystemLayout)? GetLayoutSnapshot(string layoutName) {
+			if (!_compiledLayouts.TryGetValue(layoutName, out var layout))
+				return null;
+
+			return (
+				layout.DisplayCode,
+				new Dictionary<char, char>(layout.BaseToLayout),
+				new Dictionary<char, char>(layout.KeyOverrides),
+				layout.Hkls.Count > 0
+			);
+		}
+
+		public bool SaveLayoutCustomization(string layoutName, string displayCode, Dictionary<char, char> keyOverrides) {
+			if (!_compiledLayouts.TryGetValue(layoutName, out var compiled))
+				return false;
+
+			string cleanCode = string.IsNullOrWhiteSpace(displayCode)
+				? MakeDefaultDisplayCode(layoutName)
+				: displayCode.Trim().ToUpperInvariant();
+			if (cleanCode.Length > 4)
+				cleanCode = cleanCode[..4];
+
+			var serializedOverrides = new Dictionary<string, string>();
+			foreach (var kvp in keyOverrides)
+				serializedOverrides[kvp.Key.ToString()] = kvp.Value.ToString();
+
+			var defs = _loadedDefinitions.Count > 0
+				? [.. _loadedDefinitions]
+				: GetFallbackDefinitions();
+
+			var existing = defs.FirstOrDefault(d => string.Equals(d.Name, compiled.Name, StringComparison.OrdinalIgnoreCase));
+			if (existing != null) {
+				existing.DisplayCode = cleanCode;
+				existing.KeyOverrides = serializedOverrides.Count > 0 ? serializedOverrides : null;
+			} else {
+				defs.Add(new LayoutDefinition {
+					Name = compiled.Name,
+					DisplayCode = cleanCode,
+					Parent = _baseLayout.Name,
+					LangIds = [.. compiled.LangIds],
+					KeyOverrides = serializedOverrides.Count > 0 ? serializedOverrides : null
+				});
+			}
+
+			string targetPath = _customPath ?? _appDataPath ?? AppDataLayoutsPath;
+			if (!SaveLayoutsFile(defs, targetPath))
+				return false;
+
+			if (_staticDefinitions != null) {
+				_staticDefinitions.Clear();
+				_staticDefinitions.AddRange(defs);
+			}
+
+			Reload();
+			return true;
+		}
+
+		public bool ResetLayoutCustomization(string layoutName) {
+			if (!_compiledLayouts.TryGetValue(layoutName, out var compiled))
+				return false;
+
+			var fallback = GetFallbackDefinitions()
+				.FirstOrDefault(d => string.Equals(d.Name, compiled.Name, StringComparison.OrdinalIgnoreCase));
+			string defaultCode = fallback?.DisplayCode ?? MakeDefaultDisplayCode(compiled.Name);
+
+			return SaveLayoutCustomization(compiled.Name, defaultCode, []);
+		}
 
 		public void Reload(bool? loadSystemLayouts = null) {
 			if (loadSystemLayouts.HasValue)
@@ -145,6 +213,7 @@ namespace Switcher.Services {
 				Compile(_staticDefinitions);
 				if (_loadSystemLayouts)
 					OverlayInstalledWindowsLayouts();
+				ApplyAllKeyOverrides(_staticDefinitions);
 			} else {
 				LoadAndCompileLayouts(_loadSystemLayouts, _customPath, _appDataPath!, _localPath!);
 			}
@@ -162,6 +231,7 @@ namespace Switcher.Services {
 			if (_staticDefinitions != null) {
 				Compile(_staticDefinitions);
 				OverlayInstalledWindowsLayouts(current);
+				ApplyAllKeyOverrides(_staticDefinitions);
 			} else {
 				LoadAndCompileLayouts(true, _customPath, _appDataPath!, _localPath!, current);
 			}
@@ -240,10 +310,41 @@ namespace Switcher.Services {
 				definitions = GetFallbackDefinitions();
 			}
 
+			_loadedDefinitions = definitions;
 			Compile(definitions);
 
 			if (loadSystemLayouts)
 				OverlayInstalledWindowsLayouts(preloadedHkls);
+
+			ApplyAllKeyOverrides(definitions);
+		}
+
+		private void ApplyAllKeyOverrides(List<LayoutDefinition> definitions) {
+			foreach (var def in definitions) {
+				if (def.KeyOverrides == null || def.KeyOverrides.Count == 0)
+					continue;
+				if (!_compiledLayouts.TryGetValue(def.Name, out var compiled))
+					continue;
+
+				ApplyKeyOverrides(compiled, def.KeyOverrides);
+			}
+		}
+
+		private static void ApplyKeyOverrides(CompiledLayout compiled, Dictionary<string, string> overrides) {
+			compiled.KeyOverrides.Clear();
+			foreach (var kvp in overrides) {
+				if (kvp.Key.Length != 1 || kvp.Value.Length != 1)
+					continue;
+
+				char baseChar = kvp.Key[0];
+				char targetChar = kvp.Value[0];
+				compiled.BaseToLayout[baseChar] = targetChar;
+				compiled.KeyOverrides[baseChar] = targetChar;
+			}
+
+			compiled.LayoutToBase.Clear();
+			foreach (var kvp in compiled.BaseToLayout)
+				compiled.LayoutToBase.TryAdd(kvp.Value, kvp.Key);
 		}
 
 		private void Compile(List<LayoutDefinition> definitions) {
@@ -375,9 +476,9 @@ namespace Switcher.Services {
 
 					CompiledLayout? existing = FindUnboundLayoutByLangId(langId, boundLayouts);
 					if (existing != null) {
-						existing.BaseToLayout = baseToLayout;
-						existing.LayoutToBase = layoutToBase;
-						existing.ExtraChars = extraChars;
+						existing.BaseToLayout = new Dictionary<char, char>(baseToLayout);
+						existing.LayoutToBase = new Dictionary<char, char>(layoutToBase);
+						existing.ExtraChars = new HashSet<char>(extraChars);
 						if (!existing.LangIds.Contains(langId))
 							existing.LangIds.Add(langId);
 						if (!existing.Hkls.Contains(hkl))
@@ -917,10 +1018,16 @@ namespace Switcher.Services {
 		}
 
 		private static void SaveDefaultLayoutsFile(List<LayoutDefinition> definitions, string destinationPath) {
+			SaveLayoutsFile(definitions, destinationPath);
+		}
+
+		private static bool SaveLayoutsFile(List<LayoutDefinition> definitions, string destinationPath) {
+			string tmpPath = destinationPath + ".tmp";
 			try {
 				var serializer = new SerializerBuilder()
 					.WithNamingConvention(CamelCaseNamingConvention.Instance)
 					.WithIndentedSequences()
+					.ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull)
 					.Build();
 
 				var container = new LayoutContainer { Layouts = definitions };
@@ -929,9 +1036,17 @@ namespace Switcher.Services {
 				string? dir = Path.GetDirectoryName(destinationPath);
 				if (!string.IsNullOrEmpty(dir))
 					Directory.CreateDirectory(dir);
-				File.WriteAllText(destinationPath, yaml);
+				File.WriteAllText(tmpPath, yaml);
+				File.Move(tmpPath, destinationPath, overwrite: true);
+				return true;
 			} catch (Exception ex) {
-				LogService.Error("Failed to save default layouts.yaml", ex);
+				try {
+					if (File.Exists(tmpPath))
+						File.Delete(tmpPath);
+				} catch (Exception) {
+				}
+				LogService.Error($"Failed to save layouts.yaml to {destinationPath}", ex);
+				return false;
 			}
 		}
 
