@@ -55,21 +55,13 @@ namespace Switcher.Tests {
 		[InlineData(0xA3, 0x11)]
 		[InlineData(0xA4, 0x12)]
 		[InlineData(0xA5, 0x12)]
-		public void NormalizeKey_LeftOrRightModifier_ReturnsGenericModifierVirtualKey(int vkCode, int expectedNormalized) {
+		[InlineData(VK_A, VK_A)]
+		public void NormalizeKey_ModifiersAndRegularKeys_ReturnsExpectedVirtualKey(int vkCode, int expectedNormalized) {
 			// When
 			int actualNormalized = KeyboardHookService.NormalizeKey(vkCode);
 
 			// Then
 			Assert.Equal(expectedNormalized, actualNormalized);
-		}
-
-		[Fact]
-		public void NormalizeKey_NonModifierKey_ReturnsSameVirtualKey() {
-			// When
-			int actualNormalized = KeyboardHookService.NormalizeKey(VK_A);
-
-			// Then
-			Assert.Equal(VK_A, actualNormalized);
 		}
 
 		[Theory]
@@ -156,58 +148,19 @@ namespace Switcher.Tests {
 			Assert.Equal("", actualFormatted);
 		}
 
-		[Fact]
-		public void HotkeyContainsKey_ExactKeyPresent_ReturnsTrue() {
+		[Theory]
+		[InlineData(new[] { VK_LCTRL, VK_SPACE }, VK_SPACE, true)] // Exact match
+		[InlineData(new[] { VK_LCTRL, VK_SPACE }, 0xA3, true)]     // Opposite side of same modifier (RCtrl)
+		[InlineData(new[] { VK_LCTRL, VK_SPACE }, 0x11, true)]     // Generic Ctrl matching LCtrl
+		[InlineData(new[] { VK_LCTRL, VK_SPACE }, VK_TAB, false)]  // Unrelated key
+		[InlineData(null, VK_SPACE, false)]                        // Null hotkey
+		[InlineData(new[] { VK_LCTRL, VK_SPACE }, null, false)]    // Null key
+		public void HotkeyContainsKey_VariousInputs_ReturnsExpectedMatch(int[]? hotkey, int? key, bool expectedContains) {
 			// When
-			bool actualContains = KeyboardHookService.HotkeyContainsKey([VK_LCTRL, VK_SPACE], VK_SPACE);
+			bool actualContains = KeyboardHookService.HotkeyContainsKey(hotkey, key);
 
 			// Then
-			Assert.True(actualContains);
-		}
-
-		[Fact]
-		public void HotkeyContainsKey_OppositeSideOfSameModifier_ReturnsTrue() {
-			// When
-			bool actualContains = KeyboardHookService.HotkeyContainsKey([VK_LCTRL, VK_SPACE], 0xA3);
-
-			// Then
-			Assert.True(actualContains);
-		}
-
-		[Fact]
-		public void HotkeyContainsKey_GenericModifierMatchingLeftModifier_ReturnsTrue() {
-			// When
-			bool actualContains = KeyboardHookService.HotkeyContainsKey([VK_LCTRL, VK_SPACE], 0x11);
-
-			// Then
-			Assert.True(actualContains);
-		}
-
-		[Fact]
-		public void HotkeyContainsKey_UnrelatedKey_ReturnsFalse() {
-			// When
-			bool actualContains = KeyboardHookService.HotkeyContainsKey([VK_LCTRL, VK_SPACE], VK_TAB);
-
-			// Then
-			Assert.False(actualContains);
-		}
-
-		[Fact]
-		public void HotkeyContainsKey_NullHotkey_ReturnsFalse() {
-			// When
-			bool actualContains = KeyboardHookService.HotkeyContainsKey(null, VK_SPACE);
-
-			// Then
-			Assert.False(actualContains);
-		}
-
-		[Fact]
-		public void HotkeyContainsKey_NullKey_ReturnsFalse() {
-			// When
-			bool actualContains = KeyboardHookService.HotkeyContainsKey([VK_LCTRL, VK_SPACE], null);
-
-			// Then
-			Assert.False(actualContains);
+			Assert.Equal(expectedContains, actualContains);
 		}
 
 		[Fact]
@@ -222,93 +175,38 @@ namespace Switcher.Tests {
 		}
 
 		[Theory]
-		[InlineData("1", null)]
-		[InlineData(null, "1")]
-		public void IsWindowsLayoutHotkey_AltShiftWhenToggleIsOne_ReturnsTrue(string? hotkeyStr, string? langHotkeyStr) {
-			// Given: left Alt + right Shift normalized to generic Alt + Shift
-			List<int> keys = [0xA4, 0xA1];
-
+		[InlineData(new[] { 0xA4, 0xA1 }, "1", null, true)]  // Alt+Shift via Hotkey=1
+		[InlineData(new[] { 0xA4, 0xA1 }, null, "1", true)]  // Alt+Shift via Language Hotkey=1
+		[InlineData(new[] { 0xA2, 0xA0 }, "2", null, true)]  // Ctrl+Shift via Hotkey=2
+		[InlineData(new[] { 0xA2, 0xA0 }, null, "2", true)]  // Ctrl+Shift via Language Hotkey=2
+		[InlineData(new[] { 0xC0 }, "4", null, true)]        // Tilde via Hotkey=4
+		[InlineData(new[] { 0xC0 }, null, "4", true)]        // Tilde via Language Hotkey=4
+		[InlineData(new[] { 0xA4, 0xA0 }, "3", "3", false)]  // Alt+Shift when toggle disabled
+		[InlineData(new[] { 0x5B, VK_SPACE }, "3", "3", true)] // LWin+Space always reserved
+		[InlineData(new[] { 0x5C, VK_SPACE }, "3", "3", true)] // RWin+Space always reserved
+		public void IsWindowsLayoutHotkey_VariousCombosAndToggleSettings_ReturnsExpectedResult(
+			int[] keys,
+			string? hotkeyStr,
+			string? langHotkeyStr,
+			bool expectedResult
+		) {
 			// When
-			bool actualResult = KeyboardHookService.IsWindowsLayoutHotkey(keys, hotkeyStr, langHotkeyStr);
+			bool actualResult = KeyboardHookService.IsWindowsLayoutHotkey([.. keys], hotkeyStr, langHotkeyStr);
 
 			// Then
-			Assert.True(actualResult);
-		}
-
-		[Theory]
-		[InlineData("2", null)]
-		[InlineData(null, "2")]
-		public void IsWindowsLayoutHotkey_CtrlShiftWhenToggleIsTwo_ReturnsTrue(string? hotkeyStr, string? langHotkeyStr) {
-			// Given
-			List<int> keys = [0xA2, 0xA0];
-
-			// When
-			bool actualResult = KeyboardHookService.IsWindowsLayoutHotkey(keys, hotkeyStr, langHotkeyStr);
-
-			// Then
-			Assert.True(actualResult);
-		}
-
-		[Theory]
-		[InlineData("4", null)]
-		[InlineData(null, "4")]
-		public void IsWindowsLayoutHotkey_TildeWhenToggleIsFour_ReturnsTrue(string? hotkeyStr, string? langHotkeyStr) {
-			// Given
-			List<int> keys = [0xC0];
-
-			// When
-			bool actualResult = KeyboardHookService.IsWindowsLayoutHotkey(keys, hotkeyStr, langHotkeyStr);
-
-			// Then
-			Assert.True(actualResult);
-		}
-
-		[Fact]
-		public void IsWindowsLayoutHotkey_AltShiftWhenToggleDisabled_ReturnsFalse() {
-			// Given
-			List<int> keys = [0xA4, 0xA0];
-
-			// When
-			bool actualResult = KeyboardHookService.IsWindowsLayoutHotkey(keys, "3", "3");
-
-			// Then
-			Assert.False(actualResult);
-		}
-
-		[Theory]
-		[InlineData(0x5B)]
-		[InlineData(0x5C)]
-		public void IsWindowsLayoutHotkey_WinAndSpace_AlwaysReturnsTrue(int winVk) {
-			// Given
-			List<int> keys = [winVk, VK_SPACE];
-
-			// When
-			bool actualResult = KeyboardHookService.IsWindowsLayoutHotkey(keys, "3", "3");
-
-			// Then
-			Assert.True(actualResult);
+			Assert.Equal(expectedResult, actualResult);
 		}
 
 		#endregion
 
 		#region Instance Config & Lifecycle
 
-		[Fact]
-		public void GetCurrentBindingText_NoHotkeyConfigured_ReturnsNull() {
+		[Theory]
+		[InlineData(null)]
+		[InlineData(new int[0])]
+		public void GetCurrentBindingText_NoOrEmptyHotkeyConfigured_ReturnsNull(int[]? configuredKeys) {
 			// Given
-			using var service = CreateService(new AppConfig { HotkeyKeys = null }).Service;
-
-			// When
-			string? actualText = service.GetCurrentBindingText();
-
-			// Then
-			Assert.Null(actualText);
-		}
-
-		[Fact]
-		public void GetCurrentBindingText_EmptyHotkeyList_ReturnsNull() {
-			// Given
-			using var service = CreateService(new AppConfig { HotkeyKeys = [] }).Service;
+			using var service = CreateService(new AppConfig { HotkeyKeys = configuredKeys?.ToList() }).Service;
 
 			// When
 			string? actualText = service.GetCurrentBindingText();
@@ -487,29 +385,16 @@ namespace Switcher.Tests {
 			Assert.Equal(1, platform.MenuMaskSendCount);
 		}
 
-		[Fact]
-		public void ProcessKeyEvent_WinComboTriggered_SendsMenuMaskKey() {
+		[Theory]
+		[InlineData(0x5B)] // LWin
+		[InlineData(0x5C)] // RWin
+		public void ProcessKeyEvent_WinComboTriggered_SendsMenuMaskKey(int winVk) {
 			// Given
-			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [VK_LWIN, VK_Q] });
+			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [winVk, VK_Q] });
 			using var _ = service;
 
 			// When
-			PressKey(service, platform, VK_LWIN);
-			bool actualQEaten = PressKey(service, platform, VK_Q);
-
-			// Then
-			Assert.True(actualQEaten);
-			Assert.Equal(1, platform.MenuMaskSendCount);
-		}
-
-		[Fact]
-		public void ProcessKeyEvent_RightWinComboTriggered_SendsMenuMaskKey() {
-			// Given
-			var (service, platform) = CreateService(new AppConfig { HotkeyKeys = [0x5C, VK_Q] });
-			using var _ = service;
-
-			// When
-			PressKey(service, platform, 0x5C);
+			PressKey(service, platform, winVk);
 			bool actualQEaten = PressKey(service, platform, VK_Q);
 
 			// Then
@@ -976,8 +861,10 @@ namespace Switcher.Tests {
 			Assert.Equal(1, clearedCount);
 		}
 
-		[Fact]
-		public void StartCapturing_EscapePressed_CancelsListeningAndStops() {
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public void StartCapturing_EscapePressed_CancelsListeningStopsAndEatsKeyUp(bool singleKey) {
 			// Given
 			var (service, platform) = CreateService();
 			using var _ = service;
@@ -986,13 +873,15 @@ namespace Switcher.Tests {
 			int stoppedCount = 0;
 			service.ListeningCanceled += () => canceledCount++;
 			service.ListeningStopped += () => stoppedCount++;
-			service.StartCapturing(singleKey: false);
+			service.StartCapturing(singleKey: singleKey);
 
 			// When
-			bool actualEaten = PressKey(service, platform, VK_ESC);
+			bool actualEscDownEaten = PressKey(service, platform, VK_ESC);
+			bool actualEscUpEaten = ReleaseKey(service, platform, VK_ESC);
 
 			// Then
-			Assert.True(actualEaten);
+			Assert.True(actualEscDownEaten);
+			Assert.True(actualEscUpEaten);
 			Assert.Equal(1, canceledCount);
 			Assert.Equal(1, stoppedCount);
 		}
@@ -1051,26 +940,6 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void StartCapturing_SingleKeyEscapePressed_CancelsListeningAndEatsEscapeKeyUp() {
-			// Given
-			var (service, platform) = CreateService();
-			using var _ = service;
-			platform.DelayHandler = (_, token) => Task.Delay(Timeout.Infinite, token);
-			int canceledCount = 0;
-			service.ListeningCanceled += () => canceledCount++;
-			service.StartCapturing(singleKey: true);
-
-			// When
-			bool actualEscDownEaten = PressKey(service, platform, VK_ESC);
-			bool actualEscUpEaten = ReleaseKey(service, platform, VK_ESC);
-
-			// Then
-			Assert.True(actualEscDownEaten);
-			Assert.True(actualEscUpEaten);
-			Assert.Equal(1, canceledCount);
-		}
-
-		[Fact]
 		public void StartCapturing_WhileServiceIsPaused_StillCapturesHotkey() {
 			// Given
 			var (service, platform) = CreateService();
@@ -1108,26 +977,6 @@ namespace Switcher.Tests {
 			// Then
 			Assert.False(actualAUpEaten);
 			Assert.Null(actualCombo);
-		}
-
-		[Fact]
-		public void StartCapturing_FiveKeysAutoComplete_EatsSubsequentKeyUps() {
-			// Given
-			var (service, platform) = CreateService();
-			using var _ = service;
-			platform.DelayHandler = (_, token) => Task.Delay(Timeout.Infinite, token);
-			service.StartCapturing(singleKey: false);
-
-			// When
-			PressKey(service, platform, VK_A);
-			PressKey(service, platform, VK_B);
-			PressKey(service, platform, VK_C);
-			PressKey(service, platform, VK_D);
-			PressKey(service, platform, VK_E);
-			bool actualEUpEaten = ReleaseKey(service, platform, VK_E);
-
-			// Then
-			Assert.True(actualEUpEaten);
 		}
 
 		[Theory]
@@ -1180,7 +1029,7 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void StartCapturing_FiveKeysPressed_AutoCompletesOnFifthKey() {
+		public void StartCapturing_FiveKeysPressed_AutoCompletesOnFifthKeyAndEatsSubsequentKeyUp() {
 			// Given
 			var (service, platform) = CreateService();
 			using var _ = service;
@@ -1195,13 +1044,17 @@ namespace Switcher.Tests {
 			PressKey(service, platform, VK_C);
 			PressKey(service, platform, VK_D);
 			PressKey(service, platform, VK_E);
+			bool actualEUpEaten = ReleaseKey(service, platform, VK_E);
 
 			// Then
 			Assert.Equal([VK_A, VK_B, VK_C, VK_D, VK_E], actualCombo);
+			Assert.True(actualEUpEaten);
 		}
 
-		[Fact]
-		public async Task StartCapturing_TimeoutElapsesWithNoKeys_FiresListeningCanceledAndIdling() {
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task StartCapturing_TimeoutElapsesWithNoKeys_FiresListeningCanceledAndIdling(bool singleKey) {
 			// Given: DelayAsync completes immediately so 5-second countdown finishes instantly
 			var (service, _) = CreateService();
 			using var _ = service;
@@ -1213,7 +1066,7 @@ namespace Switcher.Tests {
 			service.ListeningStopped += () => stoppedTcs.TrySetResult();
 
 			// When
-			service.StartCapturing(singleKey: false);
+			service.StartCapturing(singleKey: singleKey);
 			await Task.WhenAll(canceledTcs.Task, stoppedTcs.Task).WaitAsync(TimeSpan.FromSeconds(3));
 
 			// Then
@@ -1243,25 +1096,6 @@ namespace Switcher.Tests {
 
 			// Then
 			Assert.Equal([VK_LCTRL, VK_Q], actualCombo);
-		}
-
-		[Fact]
-		public async Task StartCapturing_SingleKeyTimeoutWithNoKeys_FiresListeningCanceledAndIdling() {
-			// Given
-			var (service, _) = CreateService();
-			using var _ = service;
-			var canceledTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-			var stoppedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-			service.ListeningCanceled += () => canceledTcs.TrySetResult();
-			service.ListeningStopped += () => stoppedTcs.TrySetResult();
-
-			// When
-			service.StartCapturing(singleKey: true);
-			await Task.WhenAll(canceledTcs.Task, stoppedTcs.Task).WaitAsync(TimeSpan.FromSeconds(3));
-
-			// Then
-			Assert.True(canceledTcs.Task.IsCompletedSuccessfully);
-			Assert.True(stoppedTcs.Task.IsCompletedSuccessfully);
 		}
 
 		[Fact]

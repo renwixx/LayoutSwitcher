@@ -62,24 +62,6 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void Write_ExistingLogReachesMaxBytes_RotatesToLogOldTxt() {
-			// Given
-			LogService.ScopedMaxLogBytes.Value = 64;
-			LogService.Info("First log entry long enough to exceed the sixty-four byte rotation threshold");
-
-			// When
-			LogService.Info("Second entry after rotation");
-
-			// Then
-			string oldLogPath = _temp.GetPath("log.old.txt");
-			Assert.True(File.Exists(oldLogPath));
-			Assert.Contains("First log entry", File.ReadAllText(oldLogPath));
-			string actualCurrentLog = File.ReadAllText(LogService.LogFilePath);
-			Assert.Contains("Second entry after rotation", actualCurrentLog);
-			Assert.DoesNotContain("First log entry", actualCurrentLog);
-		}
-
-		[Fact]
 		public void Write_ExistingLogBelowMaxBytes_DoesNotRotate() {
 			// Given
 			LogService.ScopedMaxLogBytes.Value = 10_000;

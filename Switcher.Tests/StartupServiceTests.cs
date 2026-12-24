@@ -17,23 +17,14 @@ namespace Switcher.Tests {
 			Assert.True(actualEnabled);
 		}
 
-		[Fact]
-		public void IsEnabled_RegistryValueMissing_ReturnsFalse() {
+		[Theory]
+		[InlineData(null)]
+		[InlineData("   ")]
+		public void IsEnabled_RegistryValueMissingOrWhitespace_ReturnsFalse(string? seededValue) {
 			// Given
 			var registry = new FakeStartupRegistry();
-
-			// When
-			bool actualEnabled = StartupService.IsEnabled(registry);
-
-			// Then
-			Assert.False(actualEnabled);
-		}
-
-		[Fact]
-		public void IsEnabled_RegistryValueIsWhitespace_ReturnsFalse() {
-			// Given
-			var registry = new FakeStartupRegistry();
-			registry.Seed("Switcher", "   ");
+			if (seededValue != null)
+				registry.Seed("Switcher", seededValue);
 
 			// When
 			bool actualEnabled = StartupService.IsEnabled(registry);
@@ -87,32 +78,6 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public void SetEnabled_TrueWhenRegistryKeyUnavailable_ReturnsFalse() {
-			// Given
-			var registry = new FakeStartupRegistry { SetReturnsFalse = true };
-
-			// When
-			bool actualSuccess = StartupService.SetEnabled(true, registry, @"C:\Apps\Switcher.exe");
-
-			// Then
-			Assert.False(actualSuccess);
-		}
-
-		[Fact]
-		public void SetEnabled_TrueWhenRegistryThrows_ReturnsFalse() {
-			// Given
-			var registry = new FakeStartupRegistry {
-				SetException = new UnauthorizedAccessException("Registry locked")
-			};
-
-			// When
-			bool actualSuccess = StartupService.SetEnabled(true, registry, @"C:\Apps\Switcher.exe");
-
-			// Then
-			Assert.False(actualSuccess);
-		}
-
-		[Fact]
 		public void SetEnabled_FalseWhenValueExists_DeletesValueAndReturnsTrue() {
 			// Given
 			var registry = new FakeStartupRegistry();
@@ -138,27 +103,30 @@ namespace Switcher.Tests {
 			Assert.True(actualSuccess);
 		}
 
-		[Fact]
-		public void SetEnabled_FalseWhenRegistryKeyUnavailable_ReturnsFalse() {
+		[Theory]
+		[InlineData(true)]
+		[InlineData(false)]
+		public void SetEnabled_RegistryKeyUnavailable_ReturnsFalse(bool enabled) {
 			// Given
-			var registry = new FakeStartupRegistry { DeleteReturnsFalse = true };
+			var registry = new FakeStartupRegistry { SetReturnsFalse = true, DeleteReturnsFalse = true };
 
 			// When
-			bool actualSuccess = StartupService.SetEnabled(false, registry, null);
+			bool actualSuccess = StartupService.SetEnabled(enabled, registry, @"C:\Apps\Switcher.exe");
 
 			// Then
 			Assert.False(actualSuccess);
 		}
 
-		[Fact]
-		public void SetEnabled_FalseWhenRegistryThrows_ReturnsFalse() {
+		[Theory]
+		[InlineData(true)]
+		[InlineData(false)]
+		public void SetEnabled_RegistryThrows_ReturnsFalse(bool enabled) {
 			// Given
-			var registry = new FakeStartupRegistry {
-				DeleteException = new UnauthorizedAccessException("Registry locked")
-			};
+			var exception = new UnauthorizedAccessException("Registry locked");
+			var registry = new FakeStartupRegistry { SetException = exception, DeleteException = exception };
 
 			// When
-			bool actualSuccess = StartupService.SetEnabled(false, registry, null);
+			bool actualSuccess = StartupService.SetEnabled(enabled, registry, @"C:\Apps\Switcher.exe");
 
 			// Then
 			Assert.False(actualSuccess);

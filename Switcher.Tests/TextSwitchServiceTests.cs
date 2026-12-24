@@ -465,37 +465,27 @@ namespace Switcher.Tests {
 		}
 
 		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_SetClipboardTextThrowsAllRetries_ReturnsFailedAndStillRestoresBackup() {
+		public async Task SwitchToSpecificLayoutAsync_SetClipboardTextThrowsAllRetries_ReturnsFailedRestoresBackupAndReleasesLock() {
 			// Given
 			var (service, platform) = CreateService();
 			platform.CopiedTextOnCtrlC = "ghbdtn";
 			platform.SetTextFailCount = 5;
 			platform.InitialClipboardBackup = "KEEP_ME";
 
-			// When
-			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", true, ["english", "russian"]);
+			// When: fail on all 5 retries, then clear failure and invoke again to confirm lock release
+			SwitchOutcome actualFirstOutcome = await service.SwitchToSpecificLayoutAsync("russian", true, ["english", "russian"]);
+			int actualSetAttemptsAfterFailure = platform.SetTextAttempts;
+			int actualCtrlVAfterFailure = platform.CtrlVCount;
+			object? actualRestoredAfterFailure = platform.LastRestoredBackup;
 
-			// Then
-			Assert.Equal(SwitchOutcome.Failed, actualOutcome);
-			Assert.Equal(5, platform.SetTextAttempts);
-			Assert.Equal(0, platform.CtrlVCount);
-			Assert.Equal("KEEP_ME", platform.LastRestoredBackup);
-		}
-
-		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_AfterFailedSwitch_ReleasesLockForNextCall() {
-			// Given
-			var (service, platform) = CreateService();
-			platform.CopiedTextOnCtrlC = "ghbdtn";
-			platform.SetTextFailCount = 5;
-			SwitchOutcome firstOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
-			Assert.Equal(SwitchOutcome.Failed, firstOutcome);
-
-			// When: fix failure condition and invoke again
 			platform.SetTextFailCount = 0;
 			SwitchOutcome actualSecondOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, ["english", "russian"]);
 
 			// Then
+			Assert.Equal(SwitchOutcome.Failed, actualFirstOutcome);
+			Assert.Equal(5, actualSetAttemptsAfterFailure);
+			Assert.Equal(0, actualCtrlVAfterFailure);
+			Assert.Equal("KEEP_ME", actualRestoredAfterFailure);
 			Assert.Equal(SwitchOutcome.Switched, actualSecondOutcome);
 		}
 
@@ -534,34 +524,24 @@ namespace Switcher.Tests {
 			Assert.Equal(24, platform.RecordedDelays.Count(d => d == 10));
 		}
 
-		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_CopyTimeoutBelowLowerBound_ClampsPollingTo100Ms() {
-			// Given: copyTimeoutMs = 10 should clamp to 100 ms (10 ticks of 10 ms)
+		[Theory]
+		[InlineData(10, 10)]       // Below lower bound -> clamped to 100 ms (10 ticks)
+		[InlineData(99999, 500)]   // Above upper bound -> clamped to 5000 ms (500 ticks)
+		public async Task SwitchToSpecificLayoutAsync_CopyTimeoutOutOfRange_ClampsPollingTicks(
+			int copyTimeoutMs,
+			int expectedPollTicks
+		) {
+			// Given
 			var (service, platform) = CreateService();
 			platform.IncrementClipboardSequenceOnCtrlC = false;
 			platform.InitialClipboardBackup = null;
 
 			// When
-			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, copyTimeoutMs: 10);
+			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, copyTimeoutMs: copyTimeoutMs);
 
 			// Then
 			Assert.Equal(SwitchOutcome.CopyTimeout, actualOutcome);
-			Assert.Equal(10, platform.RecordedDelays.Count(d => d == 10));
-		}
-
-		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_CopyTimeoutAboveUpperBound_ClampsPollingTo5000Ms() {
-			// Given: copyTimeoutMs = 99999 should clamp to 5000 ms (500 ticks of 10 ms)
-			var (service, platform) = CreateService();
-			platform.IncrementClipboardSequenceOnCtrlC = false;
-			platform.InitialClipboardBackup = null;
-
-			// When
-			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync("russian", false, copyTimeoutMs: 99999);
-
-			// Then
-			Assert.Equal(SwitchOutcome.CopyTimeout, actualOutcome);
-			Assert.Equal(500, platform.RecordedDelays.Count(d => d == 10));
+			Assert.Equal(expectedPollTicks, platform.RecordedDelays.Count(d => d == 10));
 		}
 
 		[Fact]
@@ -589,9 +569,14 @@ namespace Switcher.Tests {
 			Assert.Equal(140, platform.RecordedDelays[^1]);
 		}
 
-		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_PasteRestoreDelayAboveUpperBound_ClampsRemainingDelayTo3000Ms() {
-			// Given: fixed platform clock (0 ms elapsed) isolates clamping of pasteRestoreDelayMs = 99999 -> 3000 ms
+		[Theory]
+		[InlineData(10, 50)]       // Below lower bound -> clamped to 50 ms
+		[InlineData(99999, 3000)]  // Above upper bound -> clamped to 3000 ms
+		public async Task SwitchToSpecificLayoutAsync_PasteRestoreDelayOutOfRange_ClampsRemainingDelay(
+			int pasteRestoreDelayMs,
+			int expectedFinalDelayMs
+		) {
+			// Given: fixed platform clock (0 ms elapsed) isolates clamping of pasteRestoreDelayMs
 			var (service, platform) = CreateService();
 			platform.CopiedTextOnCtrlC = "ghbdtn";
 			platform.CurrentTimestampMs = 1000;
@@ -601,32 +586,12 @@ namespace Switcher.Tests {
 				"russian",
 				false,
 				["english", "russian"],
-				pasteRestoreDelayMs: 99999
+				pasteRestoreDelayMs: pasteRestoreDelayMs
 			);
 
 			// Then
 			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
-			Assert.Equal(3000, platform.RecordedDelays[^1]);
-		}
-
-		[Fact]
-		public async Task SwitchToSpecificLayoutAsync_PasteRestoreDelayBelowLowerBound_ClampsRemainingDelayTo50Ms() {
-			// Given: fixed platform clock (0 ms elapsed) isolates clamping of pasteRestoreDelayMs = 10 -> 50 ms
-			var (service, platform) = CreateService();
-			platform.CopiedTextOnCtrlC = "ghbdtn";
-			platform.CurrentTimestampMs = 1000;
-
-			// When
-			SwitchOutcome actualOutcome = await service.SwitchToSpecificLayoutAsync(
-				"russian",
-				false,
-				["english", "russian"],
-				pasteRestoreDelayMs: 10
-			);
-
-			// Then
-			Assert.Equal(SwitchOutcome.Switched, actualOutcome);
-			Assert.Equal(50, platform.RecordedDelays[^1]);
+			Assert.Equal(expectedFinalDelayMs, platform.RecordedDelays[^1]);
 		}
 
 		[Fact]
@@ -756,31 +721,20 @@ namespace Switcher.Tests {
 			Assert.Equal(310, actualY);
 		}
 
-		[Fact]
-		public void IsProcessExcluded_NullList_ReturnsFalse() {
+		[Theory]
+		[InlineData("cmd", null, false)]
+		[InlineData("notepad", new[] { "cmd", "powershell", "wt" }, false)]
+		[InlineData("pwsh", new[] { "CMD.exe", "  PWSH.EXE " }, true)]
+		public void IsProcessExcluded_VariousLists_ReturnsExpectedResult(
+			string processName,
+			string[]? excludedProcesses,
+			bool expectedExcluded
+		) {
 			// When
-			bool actualExcluded = TextSwitchService.IsProcessExcluded("cmd", null);
+			bool actualExcluded = TextSwitchService.IsProcessExcluded(processName, excludedProcesses);
 
 			// Then
-			Assert.False(actualExcluded);
-		}
-
-		[Fact]
-		public void IsProcessExcluded_ProcessNotInNonEmptyList_ReturnsFalse() {
-			// When
-			bool actualExcluded = TextSwitchService.IsProcessExcluded("notepad", ["cmd", "powershell", "wt"]);
-
-			// Then
-			Assert.False(actualExcluded);
-		}
-
-		[Fact]
-		public void IsProcessExcluded_MatchingEntryWithExeAndDifferentCase_ReturnsTrue() {
-			// When
-			bool actualExcluded = TextSwitchService.IsProcessExcluded("pwsh", ["CMD.exe", "  PWSH.EXE "]);
-
-			// Then
-			Assert.True(actualExcluded);
+			Assert.Equal(expectedExcluded, actualExcluded);
 		}
 
 		[Fact]
@@ -885,45 +839,22 @@ namespace Switcher.Tests {
 
 		#region Clipboard Backup Cloning
 
-		[Fact]
-		public void CloneDataObjectForBackup_NullOrEmptyFormats_ReturnsNull() {
-			// Given
-			var emptyData = new StubDataObject([]);
-
-			// When
-			DataObject? actualFromNull = TextSwitchService.CloneDataObjectForBackup(null);
-			DataObject? actualFromEmpty = TextSwitchService.CloneDataObjectForBackup(emptyData);
-
-			// Then
-			Assert.Null(actualFromNull);
-			Assert.Null(actualFromEmpty);
-		}
-
-		[Fact]
-		public void CloneDataObjectForBackup_NullFormatsOrNullDataValues_ReturnsNull() {
-			// Given
-			var nullFormatsData = new StubDataObject(null);
-			var nullValueData = new StubDataObject(["UnicodeText"], _ => null);
-
-			// When
-			DataObject? actualFromNullFormats = TextSwitchService.CloneDataObjectForBackup(nullFormatsData);
-			DataObject? actualFromNullValue = TextSwitchService.CloneDataObjectForBackup(nullValueData);
-
-			// Then
-			Assert.Null(actualFromNullFormats);
-			Assert.Null(actualFromNullValue);
-		}
-
-		[Fact]
-		public void CloneDataObjectForBackup_OnlyUnreadableAndMetaFormats_ReturnsNull() {
-			// Given
-			var data = new StubDataObject(
+		public static IEnumerable<object?[]> UnclonableClipboardData() {
+			yield return [null];
+			yield return [new StubDataObject([])];
+			yield return [new StubDataObject(null)];
+			yield return [new StubDataObject(["UnicodeText"], _ => null)];
+			yield return [new StubDataObject(
 				["ExcludeClipboardContentFromMonitorProcessing", "Embed Source"],
 				format => throw new InvalidOperationException($"Cannot read {format}")
-			);
+			)];
+		}
 
+		[Theory]
+		[MemberData(nameof(UnclonableClipboardData))]
+		public void CloneDataObjectForBackup_EmptyNullOrUnreadableData_ReturnsNull(IDataObject? source) {
 			// When
-			DataObject? actualBackup = TextSwitchService.CloneDataObjectForBackup(data);
+			DataObject? actualBackup = TextSwitchService.CloneDataObjectForBackup(source);
 
 			// Then
 			Assert.Null(actualBackup);

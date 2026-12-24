@@ -28,26 +28,15 @@ namespace Switcher.Tests {
 			Assert.Equal(IntPtr.Zero, actualHkl);
 		}
 
-		[Fact]
-		public void ConvertToTarget_EmptyTargetLayoutName_ReturnsInputUnchanged() {
+		[Theory]
+		[InlineData("")]
+		[InlineData("klingon")]
+		public void ConvertToTarget_EmptyOrUnknownTargetLayoutName_ReturnsInputUnchanged(string targetLayoutName) {
 			// Given
 			var converter = CreateStaticConverter();
 
 			// When
-			string actualText = converter.ConvertToTarget("ghbdtn", "", out ushort actualLangId);
-
-			// Then
-			Assert.Equal("ghbdtn", actualText);
-			Assert.Equal((ushort)0, actualLangId);
-		}
-
-		[Fact]
-		public void ConvertToTarget_UnknownTargetLayoutName_ReturnsInputUnchanged() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualText = converter.ConvertToTarget("ghbdtn", "klingon", out ushort actualLangId);
+			string actualText = converter.ConvertToTarget("ghbdtn", targetLayoutName, out ushort actualLangId);
 
 			// Then
 			Assert.Equal("ghbdtn", actualText);
@@ -148,104 +137,37 @@ namespace Switcher.Tests {
 			Assert.Equal((ushort)0x0409, actualLangId);
 		}
 
-		[Fact]
-		public void ConvertToTarget_EnglishPipeToRussian_ConvertsPipeToSlash() {
+		[Theory]
+		[InlineData("a|b", "english", "russian", "ф/и", (ushort)0x0419)]
+		[InlineData("ф/и", "russian", "english", "a|b", (ushort)0x0409)]
+		[InlineData("yYzZ[;'\\/", "english", "german", "zZyYüöä#-", (ushort)0x0407)]
+		[InlineData("zZyYüöä#-", "german", "english", "yYzZ[;'\\/", (ushort)0x0409)]
+		[InlineData("s]'`~\\|", "english", "ukrainian", "іїє'₴ґҐ", (ushort)0x0422)]
+		[InlineData("іїє'₴ґҐ", "ukrainian", "english", "s]'`~\\|", (ushort)0x0409)]
+		[InlineData("ыъэёЫЪЭЁ\\/", "russian", "ukrainian", "іїє'ІЇЄ₴ґҐ", (ushort)0x0422)]
+		[InlineData("іїє'ІЇЄ₴ґҐ", "ukrainian", "russian", "ыъэёЫЪЭЁ\\/", (ushort)0x0419)]
+		public void ConvertToTarget_BidirectionalSpecialKeys_ConvertsExpectedCharactersAndLangId(
+			string input,
+			string sourceLayout,
+			string targetLayout,
+			string expectedText,
+			ushort expectedLangId
+		) {
 			// Given
 			var converter = CreateStaticConverter();
 
 			// When
-			string actualText = converter.ConvertToTarget("a|b", "russian", out _, ["english", "russian"], "english");
+			string actualText = converter.ConvertToTarget(
+				input,
+				targetLayout,
+				out ushort actualLangId,
+				[sourceLayout, targetLayout],
+				sourceLayout
+			);
 
 			// Then
-			Assert.Equal("ф/и", actualText);
-		}
-
-		[Fact]
-		public void ConvertToTarget_RussianSlashToEnglish_ConvertsSlashToPipe() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualText = converter.ConvertToTarget("ф/и", "english", out _, ["english", "russian"], "russian");
-
-			// Then
-			Assert.Equal("a|b", actualText);
-		}
-
-		[Fact]
-		public void ConvertToTarget_EnglishToGerman_ConvertsSwappedAndUmlautKeys() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualText = converter.ConvertToTarget("yYzZ[;'\\/", "german", out ushort actualLangId, ["english", "german"], "english");
-
-			// Then
-			Assert.Equal("zZyYüöä#-", actualText);
-			Assert.Equal((ushort)0x0407, actualLangId);
-		}
-
-		[Fact]
-		public void ConvertToTarget_GermanToEnglish_RestoresOriginalEnglishKeys() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualText = converter.ConvertToTarget("zZyYüöä#-", "english", out ushort actualLangId, ["english", "german"], "german");
-
-			// Then
-			Assert.Equal("yYzZ[;'\\/", actualText);
-			Assert.Equal((ushort)0x0409, actualLangId);
-		}
-
-		[Fact]
-		public void ConvertToTarget_EnglishToUkrainian_ConvertsInheritedAndSpecialKeys() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualText = converter.ConvertToTarget("s]'`~\\|", "ukrainian", out ushort actualLangId, ["english", "ukrainian"], "english");
-
-			// Then
-			Assert.Equal("іїє'₴ґҐ", actualText);
-			Assert.Equal((ushort)0x0422, actualLangId);
-		}
-
-		[Fact]
-		public void ConvertToTarget_UkrainianToEnglish_RestoresOriginalEnglishKeys() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualText = converter.ConvertToTarget("іїє'₴ґҐ", "english", out ushort actualLangId, ["english", "ukrainian"], "ukrainian");
-
-			// Then
-			Assert.Equal("s]'`~\\|", actualText);
-			Assert.Equal((ushort)0x0409, actualLangId);
-		}
-
-		[Fact]
-		public void ConvertToTarget_RussianToUkrainian_ConvertsUkrainianSpecificKeys() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualText = converter.ConvertToTarget("ыъэёЫЪЭЁ\\/", "ukrainian", out _, ["russian", "ukrainian"], "russian");
-
-			// Then
-			Assert.Equal("іїє'ІЇЄ₴ґҐ", actualText);
-		}
-
-		[Fact]
-		public void ConvertToTarget_UkrainianToRussian_RestoresRussianSpecificKeys() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualText = converter.ConvertToTarget("іїє'ІЇЄ₴ґҐ", "russian", out _, ["russian", "ukrainian"], "ukrainian");
-
-			// Then
-			Assert.Equal("ыъэёЫЪЭЁ\\/", actualText);
+			Assert.Equal(expectedText, actualText);
+			Assert.Equal(expectedLangId, actualLangId);
 		}
 
 		#endregion
@@ -931,8 +853,17 @@ namespace Switcher.Tests {
 			Assert.Equal("United States-Dvorak", actualVariant);
 		}
 
-		[Fact]
-		public void ResolveLayoutVariantName_StandardHkl_MatchesFullHiWordAndLangIdKlidFirst() {
+		[Theory]
+		[InlineData("Full Match", "HiWord Match", "LangId Match", "Full Match")]
+		[InlineData(null, "HiWord Match", "LangId Match", "HiWord Match")]
+		[InlineData(null, null, "LangId Match", "LangId Match")]
+		[InlineData("   ", "   ", "   ", null)]
+		public void ResolveLayoutVariantName_StandardHkl_AppliesKlidFallbackPriority(
+			string? fullMatch,
+			string? hiWordMatch,
+			string? langIdMatch,
+			string? expectedVariant
+		) {
 			// Given
 			var hkl = new IntPtr(0x00010409);
 
@@ -941,67 +872,16 @@ namespace Switcher.Tests {
 				hkl,
 				0x0409,
 				lookupByKlid: klid => klid switch {
-					"00010409" => "Full Match",
-					"00000001" => "HiWord Match",
-					"00000409" => "LangId Match",
+					"00010409" => fullMatch,
+					"00000001" => hiWordMatch,
+					"00000409" => langIdMatch,
 					_ => null
 				},
 				lookupByLayoutId: _ => null
 			);
 
 			// Then
-			Assert.Equal("Full Match", actualVariant);
-		}
-
-		[Fact]
-		public void ResolveLayoutVariantName_StandardHkl_FallsBackToHiWordKlid() {
-			// Given
-			var hkl = new IntPtr(0x00010409);
-
-			// When
-			string? actualVariant = LayoutConverterService.ResolveLayoutVariantName(
-				hkl,
-				0x0409,
-				lookupByKlid: klid => klid == "00000001" ? "HiWord Match" : null,
-				lookupByLayoutId: _ => null
-			);
-
-			// Then
-			Assert.Equal("HiWord Match", actualVariant);
-		}
-
-		[Fact]
-		public void ResolveLayoutVariantName_StandardHkl_FallsBackToLangIdKlid() {
-			// Given
-			var hkl = new IntPtr(0x00010409);
-
-			// When
-			string? actualVariant = LayoutConverterService.ResolveLayoutVariantName(
-				hkl,
-				0x0409,
-				lookupByKlid: klid => klid == "00000409" ? "LangId Match" : null,
-				lookupByLayoutId: _ => null
-			);
-
-			// Then
-			Assert.Equal("LangId Match", actualVariant);
-		}
-
-		[Fact]
-		public void ResolveLayoutVariantName_NoKlidOrLayoutIdFound_ReturnsNull() {
-			// Given
-			var hkl = new IntPtr(0x00010409);
-
-			// When
-			string? actualVariant = LayoutConverterService.ResolveLayoutVariantName(
-				hkl,
-				0x0409,
-				lookupByKlid: _ => "   ",
-				lookupByLayoutId: _ => null
-			);
-
-			// Then
-			Assert.Null(actualVariant);
+			Assert.Equal(expectedVariant, actualVariant);
 		}
 
 		[Fact]
@@ -1023,41 +903,22 @@ namespace Switcher.Tests {
 
 		#region LangId, HKL, DisplayCode & SanitizeLayoutLoop
 
-		[Fact]
-		public void GetLayoutNameByLangId_ExactLangIdMatch_ReturnsLayoutName() {
+		[Theory]
+		[InlineData((ushort)0x0419, "russian")]
+		[InlineData((ushort)0x0809, "english")]
+		[InlineData((ushort)0x0411, null)]
+		public void GetLayoutNameByLangId_ExactSublanguageOrUnknown_ReturnsExpectedLayout(
+			ushort langId,
+			string? expectedName
+		) {
 			// Given
 			var converter = CreateStaticConverter();
 
 			// When
-			string? actualName = converter.GetLayoutNameByLangId(0x0419);
+			string? actualName = converter.GetLayoutNameByLangId(langId);
 
 			// Then
-			Assert.Equal("russian", actualName);
-		}
-
-		[Fact]
-		public void GetLayoutNameByLangId_DifferentSublanguageWithSamePrimaryId_ReturnsMatchingLayout() {
-			// Given
-			var converter = CreateStaticConverter();
-			const ushort ukEnglishLangId = 0x0809;
-
-			// When
-			string? actualName = converter.GetLayoutNameByLangId(ukEnglishLangId);
-
-			// Then
-			Assert.Equal("english", actualName);
-		}
-
-		[Fact]
-		public void GetLayoutNameByLangId_UnknownLangId_ReturnsNull() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string? actualName = converter.GetLayoutNameByLangId(0x0411);
-
-			// Then
-			Assert.Null(actualName);
+			Assert.Equal(expectedName, actualName);
 		}
 
 		[Fact]
@@ -1120,40 +981,22 @@ namespace Switcher.Tests {
 			Assert.Equal("FR", actualCode);
 		}
 
-		[Fact]
-		public void GetDisplayCode_UnknownLongLayoutNameWithWhitespace_TrimsAndReturnsFirstTwoLettersUppercase() {
+		[Theory]
+		[InlineData("  spanish  ", "SP")]
+		[InlineData("x", "X")]
+		[InlineData("   ", "??")]
+		public void GetDisplayCode_UnconfiguredLayoutName_ReturnsFallbackCode(
+			string layoutName,
+			string expectedCode
+		) {
 			// Given
 			var converter = CreateStaticConverter();
 
 			// When
-			string actualCode = converter.GetDisplayCode("  spanish  ");
+			string actualCode = converter.GetDisplayCode(layoutName);
 
 			// Then
-			Assert.Equal("SP", actualCode);
-		}
-
-		[Fact]
-		public void GetDisplayCode_UnknownSingleCharLayoutName_ReturnsSingleCharUppercase() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualCode = converter.GetDisplayCode("x");
-
-			// Then
-			Assert.Equal("X", actualCode);
-		}
-
-		[Fact]
-		public void GetDisplayCode_WhitespaceLayoutName_ReturnsPlaceholder() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			string actualCode = converter.GetDisplayCode("   ");
-
-			// Then
-			Assert.Equal("??", actualCode);
+			Assert.Equal(expectedCode, actualCode);
 		}
 
 		[Fact]
@@ -1180,27 +1023,15 @@ namespace Switcher.Tests {
 			Assert.Equal(["russian", "english"], actualLoop);
 		}
 
-		[Fact]
-		public void SanitizeLayoutLoop_EmptyList_ReturnsTwoDistinctAvailableLayouts() {
+		[Theory]
+		[InlineData(new object[] { new string[0] })]
+		[InlineData((object?)null)]
+		public void SanitizeLayoutLoop_EmptyOrNullLoop_ReturnsTwoDistinctAvailableLayouts(string[]? configuredLoop) {
 			// Given
 			var converter = CreateStaticConverter();
 
 			// When
-			List<string> actualLoop = converter.SanitizeLayoutLoop([]);
-
-			// Then
-			Assert.Equal(2, actualLoop.Count);
-			Assert.Equal(2, actualLoop.Distinct(StringComparer.OrdinalIgnoreCase).Count());
-			Assert.All(actualLoop, name => Assert.Contains(name, converter.AvailableLayouts));
-		}
-
-		[Fact]
-		public void SanitizeLayoutLoop_NullLoop_ReturnsTwoDistinctAvailableLayouts() {
-			// Given
-			var converter = CreateStaticConverter();
-
-			// When
-			List<string> actualLoop = converter.SanitizeLayoutLoop(null);
+			List<string> actualLoop = converter.SanitizeLayoutLoop(configuredLoop);
 
 			// Then
 			Assert.Equal(2, actualLoop.Count);
@@ -1385,35 +1216,23 @@ namespace Switcher.Tests {
 			Assert.Contains("isBase=true", actualWarning);
 		}
 
-		[Fact]
-		public void Compile_BaseCharsLongerThanTargetChars_TruncatesToShorterLengthAndRecordsWarning() {
+		[Theory]
+		[InlineData("shortTarget", "abc", "xy")]
+		[InlineData("shortBase", "ab", "xyz")]
+		public void Compile_MismatchedBaseAndTargetCharLengths_TruncatesToShorterLengthAndRecordsWarning(
+			string layoutName,
+			string baseChars,
+			string targetChars
+		) {
 			// Given
 			var definitions = new List<LayoutDefinition> {
 				CreateBaseEnglishLayout(),
-				new() { Name = "shortTarget", BaseChars = "abc", TargetChars = "xy" }
+				new() { Name = layoutName, BaseChars = baseChars, TargetChars = targetChars }
 			};
 
 			// When
 			var converter = new LayoutConverterService(definitions);
-			string actualConverted = converter.ConvertToTarget("abc", "shortTarget", out _, ["english", "shortTarget"], "english");
-
-			// Then
-			Assert.Equal("xyc", actualConverted);
-			string actualWarning = Assert.Single(converter.LoadWarnings);
-			Assert.Contains("mismatched", actualWarning, StringComparison.OrdinalIgnoreCase);
-		}
-
-		[Fact]
-		public void Compile_BaseCharsShorterThanTargetChars_TruncatesToShorterLengthAndRecordsWarning() {
-			// Given
-			var definitions = new List<LayoutDefinition> {
-				CreateBaseEnglishLayout(),
-				new() { Name = "shortBase", BaseChars = "ab", TargetChars = "xyz" }
-			};
-
-			// When
-			var converter = new LayoutConverterService(definitions);
-			string actualConverted = converter.ConvertToTarget("abc", "shortBase", out _, ["english", "shortBase"], "english");
+			string actualConverted = converter.ConvertToTarget("abc", layoutName, out _, ["english", layoutName], "english");
 
 			// Then
 			Assert.Equal("xyc", actualConverted);
@@ -1475,26 +1294,14 @@ namespace Switcher.Tests {
 			Assert.Contains("russian", converter.AvailableLayouts);
 		}
 
-		[Fact]
-		public void Constructor_YamlMissingLayoutsKey_FallsBackToDefaultsWithWarning() {
+		[Theory]
+		[InlineData("otherKey: 123")]
+		[InlineData("layouts: []")]
+		[InlineData("   \n  ")]
+		public void Constructor_YamlWithMissingOrEmptyLayouts_FallsBackToDefaultsWithWarning(string yamlContent) {
 			// Given
 			using var temp = new TempDirectoryScope();
-			string yamlPath = temp.WriteFile("layouts.yaml", "otherKey: 123");
-
-			// When
-			var converter = new LayoutConverterService(loadSystemLayouts: false, layoutsPath: yamlPath);
-
-			// Then
-			string actualWarning = Assert.Single(converter.LoadWarnings);
-			Assert.Contains("contains no layouts", actualWarning);
-			Assert.Contains("english", converter.AvailableLayouts);
-		}
-
-		[Fact]
-		public void Constructor_YamlWithEmptyLayoutsList_FallsBackToDefaultsWithWarning() {
-			// Given
-			using var temp = new TempDirectoryScope();
-			string yamlPath = temp.WriteFile("layouts.yaml", "layouts: []");
+			string yamlPath = temp.WriteFile("layouts.yaml", yamlContent);
 
 			// When
 			var converter = new LayoutConverterService(loadSystemLayouts: false, layoutsPath: yamlPath);
@@ -1630,22 +1437,6 @@ namespace Switcher.Tests {
 			Assert.Contains("english", converter.AvailableLayouts);
 			Assert.Contains("french", converter.AvailableLayouts);
 			Assert.Equal("french", converter.GetLayoutNameByHkl(frenchHkl));
-		}
-
-		[Fact]
-		public void Constructor_EmptyWhitespaceYamlFile_FallsBackToDefaultsWithWarning() {
-			// Given: empty YAML deserializes LayoutContainer as null
-			using var temp = new TempDirectoryScope();
-			string yamlPath = temp.WriteFile("layouts.yaml", "   \n  ");
-
-			// When
-			var converter = new LayoutConverterService(loadSystemLayouts: false, layoutsPath: yamlPath);
-
-			// Then
-			string actualWarning = Assert.Single(converter.LoadWarnings);
-			Assert.Contains("contains no layouts", actualWarning);
-			Assert.Contains("english", converter.AvailableLayouts);
-			Assert.Contains("russian", converter.AvailableLayouts);
 		}
 
 		[Fact]

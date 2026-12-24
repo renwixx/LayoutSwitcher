@@ -57,40 +57,24 @@ namespace Switcher.Tests {
 
 		#region MainWindow.FormatVersionString
 
-		[Fact]
-		public void FormatVersionString_InformationalVersionWithMetadataHash_StripsPlusSuffix() {
+		[Theory]
+		[InlineData("1.2.0+abc123def", "1.0.0.0", "v1.2.0")]
+		[InlineData("1.2.0-beta.1", null, "v1.2.0-beta.1")]
+		[InlineData("   ", "2.3.4.0", "v2.3.4")]
+		[InlineData(null, null, "v1.0.0")]
+		public void FormatVersionString_VariousVersionSources_ReturnsExpectedDisplayVersion(
+			string? informationalVersion,
+			string? assemblyVersionStr,
+			string expectedVersion
+		) {
+			// Given
+			Version? assemblyVersion = assemblyVersionStr != null ? Version.Parse(assemblyVersionStr) : null;
+
 			// When
-			string actualVersion = MainWindow.FormatVersionString("1.2.0+abc123def", new Version(1, 0, 0, 0));
+			string actualVersion = MainWindow.FormatVersionString(informationalVersion, assemblyVersion);
 
 			// Then
-			Assert.Equal("v1.2.0", actualVersion);
-		}
-
-		[Fact]
-		public void FormatVersionString_InformationalVersionWithoutPlus_PrependsV() {
-			// When
-			string actualVersion = MainWindow.FormatVersionString("1.2.0-beta.1", null);
-
-			// Then
-			Assert.Equal("v1.2.0-beta.1", actualVersion);
-		}
-
-		[Fact]
-		public void FormatVersionString_EmptyInformationalVersion_UsesAssemblyVersion() {
-			// When
-			string actualVersion = MainWindow.FormatVersionString("   ", new Version(2, 3, 4, 0));
-
-			// Then
-			Assert.Equal("v2.3.4", actualVersion);
-		}
-
-		[Fact]
-		public void FormatVersionString_BothVersionsMissing_ReturnsFallbackV100() {
-			// When
-			string actualVersion = MainWindow.FormatVersionString(null, null);
-
-			// Then
-			Assert.Equal("v1.0.0", actualVersion);
+			Assert.Equal(expectedVersion, actualVersion);
 		}
 
 		[Theory]
@@ -163,36 +147,23 @@ namespace Switcher.Tests {
 
 		#region RadialMenuWindow Pure Helpers
 
-		[Fact]
-		public void ComputeSliceIndexFromRay_InsideDeadZone_ReturnsNegativeOneAndSetsDeadZoneFlag() {
+		[Theory]
+		[InlineData(15, 0, 1.0, true, -1)]  // 15 < 20 (dead zone)
+		[InlineData(20, 0, 1.0, false, 1)]  // 20 == 20 (boundary, not dead zone)
+		[InlineData(30, 0, 2.0, true, -1)]  // 30px / 2.0 DPI = 15 < 20 (dead zone)
+		public void ComputeSliceIndexFromRay_DeadZoneBoundaryAndDpi_ReturnsExpectedDeadZoneState(
+			double dx,
+			double dy,
+			double scaleX,
+			bool expectedDeadZone,
+			int expectedIndex
+		) {
 			// When
-			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(15, 0, 1.0, 20, 4, out bool actualDeadZone);
+			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(dx, dy, scaleX, 20, 4, out bool actualDeadZone);
 
 			// Then
-			Assert.True(actualDeadZone);
-			Assert.Equal(-1, actualIndex);
-		}
-
-		[Fact]
-		public void ComputeSliceIndexFromRay_ExactlyOnInnerRadiusBoundary_IsNotDeadZone() {
-			// Given: distance = 20 == innerRadius 20 -> not < innerRadius
-			// When
-			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(20, 0, 1.0, 20, 4, out bool actualDeadZone);
-
-			// Then
-			Assert.False(actualDeadZone);
-			Assert.Equal(1, actualIndex);
-		}
-
-		[Fact]
-		public void ComputeSliceIndexFromRay_ScaledDpiInsideDeadZone_AccountsForDpiScale() {
-			// Given: physical distance = 30px at 200% DPI -> 15 DIP < innerRadius 20
-			// When
-			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(30, 0, 2.0, 20, 4, out bool actualDeadZone);
-
-			// Then
-			Assert.True(actualDeadZone);
-			Assert.Equal(-1, actualIndex);
+			Assert.Equal(expectedDeadZone, actualDeadZone);
+			Assert.Equal(expectedIndex, actualIndex);
 		}
 
 		[Theory]
@@ -230,23 +201,15 @@ namespace Switcher.Tests {
 			Assert.Equal(expectedSliceIndex, actualIndex);
 		}
 
-		[Fact]
-		public void ComputeSliceIndexFromRay_SingleSlice_AlwaysSelectsIndexZero() {
-			// When
-			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(-40, 40, 1.0, 20, 1, out bool actualDeadZone);
-
-			// Then
-			Assert.False(actualDeadZone);
-			Assert.Equal(0, actualIndex);
-		}
-
 		[Theory]
-		[InlineData(40, 0, 2, 0)]   // 90 deg in 2-slice (0..180) -> slice 0
-		[InlineData(-40, 0, 2, 1)]  // 270 deg in 2-slice (180..360) -> slice 1
-		[InlineData(40, -20, 3, 0)] // ~63 deg in 3-slice (0..120) -> slice 0
-		[InlineData(0, 50, 3, 1)]   // 180 deg in 3-slice (120..240) -> slice 1
-		[InlineData(-40, -20, 3, 2)] // ~297 deg in 3-slice (240..360) -> slice 2
-		public void ComputeSliceIndexFromRay_TwoAndThreeSlices_SelectsExpectedSlice(
+		[InlineData(-40, 40, 1, 0)]     // Single slice always selects 0
+		[InlineData(40, 0, 2, 0)]       // 90 deg in 2-slice (0..180) -> slice 0
+		[InlineData(-40, 0, 2, 1)]      // 270 deg in 2-slice (180..360) -> slice 1
+		[InlineData(40, -20, 3, 0)]     // ~63 deg in 3-slice (0..120) -> slice 0
+		[InlineData(0, 50, 3, 1)]       // 180 deg in 3-slice (120..240) -> slice 1
+		[InlineData(-40, -20, 3, 2)]    // ~297 deg in 3-slice (240..360) -> slice 2
+		[InlineData(-1e-14, -50, 4, 3)] // Angle rounding to 360.0 -> clamped to count - 1
+		public void ComputeSliceIndexFromRay_VariousSliceCountsAndBoundaries_SelectsExpectedSlice(
 			double dx,
 			double dy,
 			int sliceCount,
@@ -258,17 +221,6 @@ namespace Switcher.Tests {
 			// Then
 			Assert.False(actualDeadZone);
 			Assert.Equal(expectedSliceIndex, actualIndex);
-		}
-
-		[Fact]
-		public void ComputeSliceIndexFromRay_AngleRoundingTo360Degrees_ClampsToLastSliceIndex() {
-			// Given: Atan2(-50, -1e-14)*180/PI + 90 is ~ -1.14e-14 (< 0), so + 360.0 rounds to exact 360.0 -> index == 4 -> clamped to 3
-			// When
-			int actualIndex = RadialMenuWindow.ComputeSliceIndexFromRay(-1e-14, -50, 1.0, 20, 4, out bool actualDeadZone);
-
-			// Then
-			Assert.False(actualDeadZone);
-			Assert.Equal(3, actualIndex);
 		}
 
 		[Theory]
@@ -283,81 +235,28 @@ namespace Switcher.Tests {
 			Assert.Equal(-1, actualIndex);
 		}
 
-		[Fact]
-		public void ComputeClampedWindowPosition_TargetInsideMonitorWorkArea_CentersWindowAtTarget() {
+		[Theory]
+		[InlineData(500, 400, 0, 0, 1920, 1040, 390, 290, 500, 400)]         // Inside work area
+		[InlineData(20, 10, 0, 0, 1920, 1040, 0, 0, 110, 110)]               // Top-left clamp
+		[InlineData(1910, 1030, 0, 0, 1920, 1040, 1700, 820, 1810, 930)]     // Bottom-right clamp
+		[InlineData(-1910, 50, -1920, 0, 0, 1080, -1920, 0, -1810, 110)]     // Secondary monitor negative X
+		[InlineData(100, 100, 10, 20, 160, 170, 10, 20, 120, 130)]           // Work area smaller than window
+		public void ComputeClampedWindowPosition_VariousMonitorBounds_ClampsAndUpdatesCenter(
+			int targetX, int targetY,
+			int workLeft, int workTop, int workRight, int workBottom,
+			int expectedLeft, int expectedTop, int expectedCenterX, int expectedCenterY
+		) {
 			// When
 			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
-				targetX: 500, targetY: 400, winWidthPx: 220, winHeightPx: 220,
-				workLeft: 0, workTop: 0, workRight: 1920, workBottom: 1040
+				targetX, targetY, winWidthPx: 220, winHeightPx: 220,
+				workLeft, workTop, workRight, workBottom
 			);
 
 			// Then
-			Assert.Equal(390, actualLeft);
-			Assert.Equal(290, actualTop);
-			Assert.Equal(500, actualCenterX);
-			Assert.Equal(400, actualCenterY);
-		}
-
-		[Fact]
-		public void ComputeClampedWindowPosition_TargetNearTopLeftEdge_ClampsToWorkAreaOriginAndUpdatesCenter() {
-			// When
-			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
-				targetX: 20, targetY: 10, winWidthPx: 220, winHeightPx: 220,
-				workLeft: 0, workTop: 0, workRight: 1920, workBottom: 1040
-			);
-
-			// Then
-			Assert.Equal(0, actualLeft);
-			Assert.Equal(0, actualTop);
-			Assert.Equal(110, actualCenterX);
-			Assert.Equal(110, actualCenterY);
-		}
-
-		[Fact]
-		public void ComputeClampedWindowPosition_TargetNearBottomRightEdge_ClampsInsideWorkAreaAndUpdatesCenter() {
-			// When
-			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
-				targetX: 1910, targetY: 1030, winWidthPx: 220, winHeightPx: 220,
-				workLeft: 0, workTop: 0, workRight: 1920, workBottom: 1040
-			);
-
-			// Then
-			Assert.Equal(1700, actualLeft);
-			Assert.Equal(820, actualTop);
-			Assert.Equal(1810, actualCenterX);
-			Assert.Equal(930, actualCenterY);
-		}
-
-		[Fact]
-		public void ComputeClampedWindowPosition_SecondaryMonitorWithNegativeCoordinates_ClampsWithinMonitorWorkArea() {
-			// Given: secondary monitor to the left of primary with x in [-1920, 0)
-			// When
-			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
-				targetX: -1910, targetY: 50, winWidthPx: 220, winHeightPx: 220,
-				workLeft: -1920, workTop: 0, workRight: 0, workBottom: 1080
-			);
-
-			// Then
-			Assert.Equal(-1920, actualLeft);
-			Assert.Equal(0, actualTop);
-			Assert.Equal(-1810, actualCenterX);
-			Assert.Equal(110, actualCenterY);
-		}
-
-		[Fact]
-		public void ComputeClampedWindowPosition_WorkAreaSmallerThanWindow_PinsToWorkAreaOrigin() {
-			// Given: work area 150x150 smaller than 220x220 window -> maxLeft = workLeft, maxTop = workTop
-			// When
-			var (actualLeft, actualTop, actualCenterX, actualCenterY) = RadialMenuWindow.ComputeClampedWindowPosition(
-				targetX: 100, targetY: 100, winWidthPx: 220, winHeightPx: 220,
-				workLeft: 10, workTop: 20, workRight: 160, workBottom: 170
-			);
-
-			// Then
-			Assert.Equal(10, actualLeft);
-			Assert.Equal(20, actualTop);
-			Assert.Equal(120, actualCenterX);
-			Assert.Equal(130, actualCenterY);
+			Assert.Equal(expectedLeft, actualLeft);
+			Assert.Equal(expectedTop, actualTop);
+			Assert.Equal(expectedCenterX, actualCenterX);
+			Assert.Equal(expectedCenterY, actualCenterY);
 		}
 
 		[Theory]

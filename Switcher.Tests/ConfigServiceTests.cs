@@ -29,14 +29,16 @@ namespace Switcher.Tests {
 			Assert.Equal(AppConfig.DefaultExcludedProcesses, actualConfig.ExcludedProcesses);
 		}
 
-		[Fact]
-		public void Load_EmptyYamlFile_ReturnsAllDefaultFieldsWithoutWarning() {
+		[Theory]
+		[InlineData("")]
+		[InlineData("# Switcher config\n   \n# end\n")]
+		public void Load_EmptyOrCommentOnlyYamlFile_ReturnsAllDefaultFieldsWithoutWarning(string yamlContent) {
 			// Given
 			using var temp = new TempDirectoryScope();
-			string emptyPath = temp.WriteFile("config.yaml", "");
+			string filePath = temp.WriteFile("config.yaml", yamlContent);
 
 			// When
-			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, emptyPath);
+			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, filePath);
 
 			// Then
 			Assert.Null(actualWarning);
@@ -50,21 +52,6 @@ namespace Switcher.Tests {
 			Assert.Equal(200, actualConfig.PasteRestoreDelayMs);
 			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
 			Assert.Equal(AppConfig.DefaultExcludedProcesses, actualConfig.ExcludedProcesses);
-		}
-
-		[Fact]
-		public void Load_CommentsAndWhitespaceOnlyYaml_ReturnsDefaultsWithoutWarning() {
-			// Given
-			using var temp = new TempDirectoryScope();
-			string commentPath = temp.WriteFile("config.yaml", "# Switcher config\n   \n# end\n");
-
-			// When
-			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, commentPath);
-
-			// Then
-			Assert.Null(actualWarning);
-			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
-			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 		}
 
 		[Fact]
@@ -121,12 +108,13 @@ namespace Switcher.Tests {
 			Assert.Equal(750, actualConfig.CopyTimeoutMs);
 		}
 
-		[Fact]
-		public void Load_CorruptYamlSyntax_BacksUpExactContentAndReturnsWarning() {
+		[Theory]
+		[InlineData("hotkeyKeys: [[[ broken")]
+		[InlineData("copyTimeoutMs: \"not_a_number\"")]
+		public void Load_InvalidYamlContent_BacksUpExactContentAndReturnsDefaultsWithWarning(string invalidYaml) {
 			// Given
 			using var temp = new TempDirectoryScope();
-			const string corruptYaml = "hotkeyKeys: [[[ broken";
-			string configPath = temp.WriteFile("config.yaml", corruptYaml);
+			string configPath = temp.WriteFile("config.yaml", invalidYaml);
 
 			// When
 			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, configPath);
@@ -136,26 +124,8 @@ namespace Switcher.Tests {
 			Assert.False(File.Exists(configPath));
 			string[] actualBackups = Directory.GetFiles(temp.RootPath, "config.yaml.corrupt.*.bak");
 			Assert.Single(actualBackups);
-			Assert.Equal(corruptYaml, File.ReadAllText(actualBackups[0]));
+			Assert.Equal(invalidYaml, File.ReadAllText(actualBackups[0]));
 			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
-		}
-
-		[Fact]
-		public void Load_TypeMismatchInYaml_BacksUpFileAndReturnsWarning() {
-			// Given
-			using var temp = new TempDirectoryScope();
-			const string invalidTypeYaml = "copyTimeoutMs: \"not_a_number\"";
-			string configPath = temp.WriteFile("config.yaml", invalidTypeYaml);
-
-			// When
-			AppConfig actualConfig = ConfigService.Load(out string? actualWarning, configPath);
-
-			// Then
-			Assert.NotNull(actualWarning);
-			Assert.False(File.Exists(configPath));
-			string[] actualBackups = Directory.GetFiles(temp.RootPath, "config.yaml.corrupt.*.bak");
-			Assert.Single(actualBackups);
-			Assert.Equal(invalidTypeYaml, File.ReadAllText(actualBackups[0]));
 			Assert.Equal(600, actualConfig.CopyTimeoutMs);
 		}
 
@@ -224,58 +194,15 @@ namespace Switcher.Tests {
 			Assert.Equal(expectedDelayMs, actualConfig.PasteRestoreDelayMs);
 		}
 
-		[Fact]
-		public void Load_NullLayoutLoop_ResetsToDefaultLoop() {
+		[Theory]
+		[InlineData("layoutLoop: null")]
+		[InlineData("layoutLoop: []")]
+		[InlineData("layoutLoop:\n  - german")]
+		[InlineData("layoutLoop:\n  - german\n  - GERMAN\n  - \"   \"")]
+		public void Load_InvalidOrTooShortLayoutLoop_ResetsToDefaultLoop(string yamlContent) {
 			// Given
 			using var temp = new TempDirectoryScope();
-			string configPath = temp.WriteFile("config.yaml", "layoutLoop: null");
-
-			// When
-			AppConfig actualConfig = ConfigService.Load(configPath);
-
-			// Then
-			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
-		}
-
-		[Fact]
-		public void Load_EmptyLayoutLoop_ResetsToDefaultLoop() {
-			// Given
-			using var temp = new TempDirectoryScope();
-			string configPath = temp.WriteFile("config.yaml", "layoutLoop: []");
-
-			// When
-			AppConfig actualConfig = ConfigService.Load(configPath);
-
-			// Then
-			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
-		}
-
-		[Fact]
-		public void Load_LayoutLoopWithSingleEntry_ResetsToDefaultLoop() {
-			// Given
-			using var temp = new TempDirectoryScope();
-			string configPath = temp.WriteFile("config.yaml", """
-				layoutLoop:
-				  - german
-				""");
-
-			// When
-			AppConfig actualConfig = ConfigService.Load(configPath);
-
-			// Then
-			Assert.Equal(["english", "russian"], actualConfig.LayoutLoop);
-		}
-
-		[Fact]
-		public void Load_LayoutLoopWithOnlyDuplicatesOfOneLanguage_ResetsToDefaultLoop() {
-			// Given
-			using var temp = new TempDirectoryScope();
-			string configPath = temp.WriteFile("config.yaml", """
-				layoutLoop:
-				  - german
-				  - GERMAN
-				  - "   "
-				""");
+			string configPath = temp.WriteFile("config.yaml", yamlContent);
 
 			// When
 			AppConfig actualConfig = ConfigService.Load(configPath);
